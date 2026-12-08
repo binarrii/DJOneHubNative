@@ -88,12 +88,16 @@ type app struct {
 	esimSwitchAllowed bool
 	esimOperationMu   sync.RWMutex
 	esimOperation     *esimOperationSnapshot
+	usbATMu           sync.Mutex
 	usbAT             *usbAT
 	port              string
 	discoveryError    string
 	usbDevice         *usbDeviceStatus
 	usbATBackoffUntil time.Time
 	usbATBackoffErr   string
+	usbCurrentEnumID  string
+	usbSawDetach      bool
+	usbADBSafeAfter   time.Time
 
 	smsMu          sync.RWMutex
 	sms            []receivedSMS
@@ -126,11 +130,15 @@ type app struct {
 	moduleVoiceRouteStarting bool
 
 	// 测试注入钩子（生产环境为 nil）
-	adbProbeHook         func() error
-	openADB              func() (adbRunner, error)
-	adbReconnectDelay    time.Duration
-	adbRouteStartTimeout time.Duration
-	usbDevicePresent     func() bool
+	adbProbeHook               func() error
+	openADB                    func() (adbRunner, error)
+	adbReconnectDelay          time.Duration
+	adbRouteStartTimeout       time.Duration
+	adbReenumerationSettleWait time.Duration
+	callModeRebootVerifyWait   time.Duration
+	usbDevicePresent           func() bool
+	usbDiscoverHook            func() *usbDeviceStatus
+	atCommandHook              func(command string, timeout time.Duration) (string, error)
 
 	// 来电事件缓存（URC 驱动），供通话状态查询在 CLCC 失败/无条目时兜底
 	callMu          sync.Mutex
@@ -160,22 +168,24 @@ type app struct {
 }
 
 type usbInterfaceStatus struct {
-	Number    int `json:"number"`
-	Class     int `json:"class"`
-	Subclass  int `json:"subclass"`
-	Protocol  int `json:"protocol"`
-	Endpoints int `json:"endpoints"`
+	Number         int    `json:"number"`
+	Class          int    `json:"class"`
+	Subclass       int    `json:"subclass"`
+	Protocol       int    `json:"protocol"`
+	Endpoints      int    `json:"endpoints"`
+	ExclusiveOwner string `json:"exclusive_owner,omitempty"`
 }
 
 type usbDeviceStatus struct {
-	Product    string               `json:"product"`
-	Vendor     string               `json:"vendor"`
-	VendorID   string               `json:"vendor_id"`
-	ProductID  string               `json:"product_id"`
-	LocationID string               `json:"location_id"`
-	Speed      string               `json:"speed"`
-	Mode       string               `json:"mode"`
-	Interfaces []usbInterfaceStatus `json:"interfaces"`
+	Product       string               `json:"product"`
+	Vendor        string               `json:"vendor"`
+	VendorID      string               `json:"vendor_id"`
+	ProductID     string               `json:"product_id"`
+	LocationID    string               `json:"location_id"`
+	EnumerationID string               `json:"enumeration_id,omitempty"`
+	Speed         string               `json:"speed"`
+	Mode          string               `json:"mode"`
+	Interfaces    []usbInterfaceStatus `json:"interfaces"`
 }
 
 type networkDiagnostic struct {
@@ -260,8 +270,12 @@ func main() {
 				discoveryError:  err.Error(),
 				usbDevice:       usbDevice,
 				usbAT:           usbATDevice,
+				usbSawDetach:    usbDevice == nil,
 				smsPollInterval: 8 * time.Second,
 				smsReassembler:  smscodec.NewReassembler(),
+			}
+			if usbDevice != nil {
+				instance.usbCurrentEnumID = usbDevice.EnumerationID
 			}
 			if usbDevice != nil {
 				log.Printf("DJI USB device detected without AT serial port: %s %s (%s:%s)",
@@ -530,18 +544,29 @@ func discoverDJIUSBDevice() *usbDeviceStatus {
 	for _, block := range strings.Split(string(out), "\n\n") {
 		vendorID, okVendor := intProperty(block, "idVendor")
 		productID, okProduct := intProperty(block, "idProduct")
-		if !okVendor || !okProduct || vendorID != 0x2ca3 {
+		if !okVendor || !okProduct || (vendorID != 0x2ca3 && !(vendorID == 0x2c7c && productID == 0x0125)) {
 			continue
 		}
 		if device == nil {
+			locationID := formatHexProperty(block, "locationID")
+			entryID := usbRegistryEntryID(block)
+			enumID := locationID
+			if entryID != "" {
+				if locationID != "" {
+					enumID = locationID + ":" + entryID
+				} else {
+					enumID = entryID
+				}
+			}
 			device = &usbDeviceStatus{
-				Product:    stringProperty(block, "USB Product Name"),
-				Vendor:     stringProperty(block, "USB Vendor Name"),
-				VendorID:   fmt.Sprintf("%04x", vendorID),
-				ProductID:  fmt.Sprintf("%04x", productID),
-				LocationID: formatHexProperty(block, "locationID"),
-				Speed:      usbSpeedName(intPropertyOrZero(block, "USBSpeed")),
-				Mode:       "vendor-specific USB mode",
+				Product:       stringProperty(block, "USB Product Name"),
+				Vendor:        stringProperty(block, "USB Vendor Name"),
+				VendorID:      fmt.Sprintf("%04x", vendorID),
+				ProductID:     fmt.Sprintf("%04x", productID),
+				LocationID:    locationID,
+				EnumerationID: enumID,
+				Speed:         usbSpeedName(intPropertyOrZero(block, "USBSpeed")),
+				Mode:          "vendor-specific USB mode",
 			}
 			if strings.TrimSpace(device.Product) == "" {
 				device.Product = "DJI 4G Module"
@@ -555,11 +580,12 @@ func discoverDJIUSBDevice() *usbDeviceStatus {
 			continue
 		}
 		iface := usbInterfaceStatus{
-			Number:    ifaceNumber,
-			Class:     intPropertyOrZero(block, "bInterfaceClass"),
-			Subclass:  intPropertyOrZero(block, "bInterfaceSubClass"),
-			Protocol:  intPropertyOrZero(block, "bInterfaceProtocol"),
-			Endpoints: intPropertyOrZero(block, "bNumEndpoints"),
+			Number:         ifaceNumber,
+			Class:          intPropertyOrZero(block, "bInterfaceClass"),
+			Subclass:       intPropertyOrZero(block, "bInterfaceSubClass"),
+			Protocol:       intPropertyOrZero(block, "bInterfaceProtocol"),
+			Endpoints:      intPropertyOrZero(block, "bNumEndpoints"),
+			ExclusiveOwner: stringProperty(block, "UsbExclusiveOwner"),
 		}
 		device.Interfaces = append(device.Interfaces, iface)
 	}
@@ -609,6 +635,16 @@ func stringProperty(block, name string) string {
 		return ""
 	}
 	return match[1]
+}
+
+var usbRegistryEntryIDPattern = regexp.MustCompile(`\bid\s+(0x[0-9a-fA-F]+)\b`)
+
+func usbRegistryEntryID(block string) string {
+	match := usbRegistryEntryIDPattern.FindStringSubmatch(block)
+	if len(match) != 2 {
+		return ""
+	}
+	return strings.ToLower(match[1])
 }
 
 func formatHexProperty(block, name string) string {
@@ -749,23 +785,145 @@ func (a *app) pollSMSOnce() error {
 	return nil
 }
 
+func (a *app) currentUSBAT() *usbAT {
+	a.usbATMu.Lock()
+	defer a.usbATMu.Unlock()
+	return a.usbAT
+}
+
+func (a *app) usbATDisplayInfo() (string, string) {
+	a.usbATMu.Lock()
+	defer a.usbATMu.Unlock()
+	return a.port, a.discoveryError
+}
+
+func (a *app) discoverUSBDevice() *usbDeviceStatus {
+	if a.usbDiscoverHook != nil {
+		return a.usbDiscoverHook()
+	}
+	return discoverDJIUSBDevice()
+}
+
+func (a *app) effectiveADBSettleDelay() time.Duration {
+	if a.adbReenumerationSettleWait > 0 {
+		return a.adbReenumerationSettleWait
+	}
+	return callModeADBReenumerationSettleDelay
+}
+
+func (a *app) observeUSBDeviceLocked(usbDevice *usbDeviceStatus) {
+	a.usbDevice = usbDevice
+	if usbDevice == nil {
+		if a.usbCurrentEnumID != "" {
+			a.usbCurrentEnumID = ""
+			a.usbSawDetach = true
+			a.usbADBSafeAfter = time.Time{}
+		}
+		return
+	}
+	enumID := usbDevice.EnumerationID
+	if a.usbSawDetach || (a.usbCurrentEnumID != "" && enumID != "" && enumID != a.usbCurrentEnumID) {
+		delay := a.effectiveADBSettleDelay()
+		a.usbCurrentEnumID = enumID
+		a.usbSawDetach = false
+		a.usbADBSafeAfter = time.Now().Add(delay)
+		log.Printf("call mode: observed new USB enumeration %s; holding ADB probes for %s until adbd settles", enumID, delay)
+		return
+	}
+	if a.usbCurrentEnumID == "" && enumID != "" {
+		a.usbCurrentEnumID = enumID
+	}
+}
+
+func (a *app) currentUSBEnumerationID() string {
+	dev := a.currentUSBDevice()
+	if dev == nil {
+		return ""
+	}
+	return dev.EnumerationID
+}
+
+func (a *app) adbSettleRemaining() time.Duration {
+	_ = a.currentUSBDevice()
+	a.usbATMu.Lock()
+	defer a.usbATMu.Unlock()
+	remaining := time.Until(a.usbADBSafeAfter)
+	if remaining > 0 {
+		return remaining
+	}
+	return 0
+}
+
+func (a *app) detectForeignUSBConflict() string {
+	if a.modem != nil {
+		return ""
+	}
+	dev := a.currentUSBDevice()
+	if dev == nil {
+		return ""
+	}
+	selfPrefix := fmt.Sprintf("pid %d,", os.Getpid())
+	for _, iface := range dev.Interfaces {
+		if iface.Class != 255 {
+			continue
+		}
+		owner := strings.TrimSpace(iface.ExclusiveOwner)
+		if owner == "" || strings.HasPrefix(owner, "Apple") || strings.Contains(owner, selfPrefix) {
+			continue
+		}
+		lower := strings.ToLower(owner)
+		if strings.Contains(lower, "djonehub-macos") || strings.Contains(lower, "djonehubnotifier") {
+			return fmt.Sprintf(
+				"检测到旧版后台服务（%s）占用了模块 USB interface %d，会在重连时向 ADB 接口发送 AT 指令导致 ADB 挂死；请先卸载 ~/Library/LaunchAgents/com.jamie.djonehub*.plist 并重启模块",
+				owner,
+				iface.Number,
+			)
+		}
+		return fmt.Sprintf(
+			"检测到外部进程（%s）占用了模块 USB interface %d，可能干扰模块 AT/ADB 通信；请先关闭该进程（若为 Android adb 请执行 adb kill-server）后重试",
+			owner,
+			iface.Number,
+		)
+	}
+	return ""
+}
+
 func (a *app) ensureUSBAT() error {
-	if a.modem != nil || a.usbAT != nil {
+	if a.modem != nil {
 		return nil
 	}
-	if a.currentUSBDevice() == nil {
+	a.usbATMu.Lock()
+	if a.usbAT != nil {
+		a.usbATMu.Unlock()
+		return nil
+	}
+	a.usbATMu.Unlock()
+
+	usbDevice := a.discoverUSBDevice()
+
+	a.usbATMu.Lock()
+	a.observeUSBDeviceLocked(usbDevice)
+	if a.usbAT != nil {
+		a.usbATMu.Unlock()
+		return nil
+	}
+	if usbDevice == nil {
 		a.port = "未检测到 DJI USB 设备"
 		a.discoveryError = "DJI USB device is not connected"
+		a.usbATMu.Unlock()
 		return errors.New("DJI USB device is not connected")
 	}
 	if !a.usbATBackoffUntil.IsZero() && time.Now().Before(a.usbATBackoffUntil) {
-		if a.usbATBackoffErr != "" {
-			return fmt.Errorf("USB AT is cooling down after disconnect: %s", a.usbATBackoffErr)
+		backoffErr := a.usbATBackoffErr
+		a.usbATMu.Unlock()
+		if backoffErr != "" {
+			return fmt.Errorf("USB AT is cooling down after disconnect: %s", backoffErr)
 		}
 		return errors.New("USB AT is cooling down after disconnect")
 	}
 	dev, err := openDJIUSBAT()
 	if err != nil {
+		a.usbATMu.Unlock()
 		return err
 	}
 	a.usbAT = dev
@@ -773,6 +931,8 @@ func (a *app) ensureUSBAT() error {
 	a.usbATBackoffErr = ""
 	a.port = dev.Description()
 	a.discoveryError = ""
+	a.usbATMu.Unlock()
+
 	log.Printf("USB AT bridge opened on DJI %s", dev.Description())
 	// The first open may fail while USB is re-enumerating. When a later poll
 	// succeeds, rebuild the eSIM service that startup could not create.
@@ -788,7 +948,7 @@ func (a *app) isUSBDevicePresent() bool {
 }
 
 func (a *app) resetUSBATIfGone(err error) {
-	if err == nil || a.usbAT == nil {
+	if err == nil || a.currentUSBAT() == nil {
 		return
 	}
 	text := strings.ToUpper(err.Error())
@@ -808,16 +968,23 @@ func (a *app) resetUSBATIfGone(err error) {
 // A later status/SMS poll will discover and open a newly connected module.
 func (a *app) markUSBATDetached(reason string) {
 	a.onURCHangup()
-	if a.usbAT != nil {
-		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
-		a.usbAT.Close()
-		a.usbAT = nil
-	}
+	a.usbATMu.Lock()
+	old := a.usbAT
+	a.usbAT = nil
 	a.usbDevice = nil
+	a.usbCurrentEnumID = ""
+	a.usbSawDetach = true
+	a.usbADBSafeAfter = time.Time{}
 	a.port = "未检测到 DJI USB 设备"
 	a.discoveryError = "DJI USB device is not connected"
 	a.usbATBackoffUntil = time.Now().Add(2 * time.Second)
 	a.usbATBackoffErr = reason
+	a.usbATMu.Unlock()
+
+	if old != nil {
+		log.Printf("USB AT bridge detached; waiting for a new enumeration: %s", reason)
+		old.Close()
+	}
 	a.resetModuleVoiceState()
 	if manager, _ := a.currentESIMManager(); manager != nil {
 		manager.NotifyModemReset()
@@ -902,9 +1069,10 @@ func securityHeaders(next http.Handler) http.Handler {
 func (a *app) health(w http.ResponseWriter, _ *http.Request) {
 	usbDevice := a.currentUSBDevice()
 	esimManager, _ := a.currentESIMManager()
+	port, discoveryError := a.usbATDisplayInfo()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "port": a.port, "esim_available": esimManager != nil,
-		"usb_device": usbDevice, "discovery_error": a.discoveryError,
+		"ok": true, "port": port, "esim_available": esimManager != nil,
+		"usb_device": usbDevice, "discovery_error": discoveryError,
 	})
 }
 
@@ -912,13 +1080,13 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 	if a.modem == nil {
 		// A libusb handle may survive a physical unplug. Refresh the macOS USB
 		// inventory before using it so the UI never reports a stale connection.
-		if a.usbAT != nil && a.currentUSBDevice() == nil {
+		if a.currentUSBAT() != nil && a.currentUSBDevice() == nil {
 			a.markUSBATDetached("DJI USB device disconnected")
 		}
 		if err := a.ensureUSBAT(); err != nil {
 			log.Printf("USB AT retry failed: %v", err)
 		}
-		if a.usbAT != nil {
+		if a.currentUSBAT() != nil {
 			status, err := a.usbATStatus()
 			if err == nil {
 				writeJSON(w, http.StatusOK, status)
@@ -928,6 +1096,7 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 			log.Printf("USB AT status failed: %v", err)
 		}
 		usbDevice := a.currentUSBDevice()
+		_, discoveryError := a.usbATDisplayInfo()
 		summary := "未发现 AT 串口"
 		operator := "未连接"
 		network := "不可用"
@@ -942,7 +1111,7 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 			"network_mode":    network,
 			"sim_inserted":    false,
 			"hardware_status": summary,
-			"discovery_error": a.discoveryError,
+			"discovery_error": discoveryError,
 			"usb_device":      usbDevice,
 		})
 		return
@@ -952,27 +1121,35 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 
 func (a *app) currentUSBDevice() *usbDeviceStatus {
 	if a.modem != nil {
+		a.usbATMu.Lock()
+		defer a.usbATMu.Unlock()
 		return a.usbDevice
 	}
-	usbDevice := discoverDJIUSBDevice()
+	usbDevice := a.discoverUSBDevice()
 	// Never retain the last successful scan: that is stale after an unplug.
-	a.usbDevice = usbDevice
+	a.usbATMu.Lock()
+	a.observeUSBDeviceLocked(usbDevice)
+	a.usbATMu.Unlock()
 	return usbDevice
 }
 
 func (a *app) usbATStatus() (modem.DeviceStatus, error) {
-	firmwareResp, _ := a.usbAT.Command("ATI", 3*time.Second)
-	cpinResp, cpinErr := a.usbAT.Command("AT+CPIN?", 3*time.Second)
-	csqResp, _ := a.usbAT.Command("AT+CSQ", 3*time.Second)
-	ceregResp, _ := a.usbAT.Command("AT+CEREG?", 3*time.Second)
-	cregResp, _ := a.usbAT.Command("AT+CREG?", 3*time.Second)
-	_, _ = a.usbAT.Command("AT+COPS=3,2", 3*time.Second)
-	copsResp, _ := a.usbAT.Command("AT+COPS?", 3*time.Second)
-	qccidResp, _ := a.usbAT.Command("AT+QCCID", 3*time.Second)
-	cimiResp, _ := a.usbAT.Command("AT+CIMI", 3*time.Second)
-	gsnResp, _ := a.usbAT.Command("AT+CGSN", 3*time.Second)
-	qnwinfoResp, _ := a.usbAT.Command("AT+QNWINFO", 3*time.Second)
-	usbnetResp, _ := a.usbAT.Command(`AT+QCFG="usbnet"`, 3*time.Second)
+	u := a.currentUSBAT()
+	if u == nil {
+		return modem.DeviceStatus{}, errors.New("USB AT device is not open")
+	}
+	firmwareResp, _ := u.Command("ATI", 3*time.Second)
+	cpinResp, cpinErr := u.Command("AT+CPIN?", 3*time.Second)
+	csqResp, _ := u.Command("AT+CSQ", 3*time.Second)
+	ceregResp, _ := u.Command("AT+CEREG?", 3*time.Second)
+	cregResp, _ := u.Command("AT+CREG?", 3*time.Second)
+	_, _ = u.Command("AT+COPS=3,2", 3*time.Second)
+	copsResp, _ := u.Command("AT+COPS?", 3*time.Second)
+	qccidResp, _ := u.Command("AT+QCCID", 3*time.Second)
+	cimiResp, _ := u.Command("AT+CIMI", 3*time.Second)
+	gsnResp, _ := u.Command("AT+CGSN", 3*time.Second)
+	qnwinfoResp, _ := u.Command("AT+QNWINFO", 3*time.Second)
+	usbnetResp, _ := u.Command(`AT+QCFG="usbnet"`, 3*time.Second)
 
 	if cpinErr != nil {
 		return modem.DeviceStatus{}, cpinErr
@@ -1136,7 +1313,11 @@ func parseUSBATQNWInfo(resp string) (mode, duplex, band string, channel uint32) 
 }
 
 func (a *app) readUSBATSMS() ([]receivedSMS, error) {
-	if _, err := a.usbAT.Command("AT+CMGF=0", 3*time.Second); err != nil {
+	u := a.currentUSBAT()
+	if u == nil {
+		return nil, errors.New("USB AT device is not open")
+	}
+	if _, err := u.Command("AT+CMGF=0", 3*time.Second); err != nil {
 		return nil, fmt.Errorf("set SMS PDU mode: %w", err)
 	}
 	memories := []string{"SM", "ME"}
@@ -1168,10 +1349,14 @@ func (a *app) readUSBATSMS() ([]receivedSMS, error) {
 }
 
 func (a *app) readUSBATSMSFromMemory(memory string) ([]receivedSMS, error) {
-	if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
+	u := a.currentUSBAT()
+	if u == nil {
+		return nil, errors.New("USB AT device is not open")
+	}
+	if _, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
 		return nil, fmt.Errorf("select storage: %w", err)
 	}
-	resp, err := a.usbAT.Command("AT+CMGL=4", 15*time.Second)
+	resp, err := u.Command("AT+CMGL=4", 15*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("list SMS: %w", err)
 	}
@@ -1213,15 +1398,19 @@ func (a *app) readUSBATSMSFromMemory(memory string) ([]receivedSMS, error) {
 }
 
 func (a *app) clearUSBATSMSMemory(memory string) (before, after int, err error) {
-	resp, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+	u := a.currentUSBAT()
+	if u == nil {
+		return 0, 0, errors.New("USB AT device is not open")
+	}
+	resp, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
 		return 0, 0, fmt.Errorf("select storage: %w", err)
 	}
 	before = parseUSBATCPMSUsed(resp)
-	if _, err := a.usbAT.Command("AT+CMGD=1,4", 20*time.Second); err != nil {
+	if _, err := u.Command("AT+CMGD=1,4", 20*time.Second); err != nil {
 		return before, 0, fmt.Errorf("delete messages: %w", err)
 	}
-	resp, err = a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+	resp, err = u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 	if err != nil {
 		return before, 0, fmt.Errorf("recheck storage: %w", err)
 	}
@@ -1357,9 +1546,14 @@ func (a *app) smsStorageUsage(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable: "+err.Error())
 		return
 	}
+	u := a.currentUSBAT()
+	if u == nil {
+		writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable")
+		return
+	}
 	re := regexp.MustCompile(`\+CPMS:\s*(\d+),(\d+)`)
 	for _, memory := range []string{"SM", "ME"} {
-		resp, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
+		resp, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second)
 		if err != nil {
 			continue
 		}
@@ -1653,11 +1847,16 @@ func (a *app) deleteSMS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable: "+err.Error())
 		return
 	}
-	if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
+	u := a.currentUSBAT()
+	if u == nil {
+		writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable")
+		return
+	}
+	if _, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
 		writeError(w, http.StatusBadGateway, "select storage: "+err.Error())
 		return
 	}
-	if _, err := a.usbAT.Command(fmt.Sprintf("AT+CMGD=%d", body.Index), 10*time.Second); err != nil {
+	if _, err := u.Command(fmt.Sprintf("AT+CMGD=%d", body.Index), 10*time.Second); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
@@ -1723,13 +1922,18 @@ func (a *app) deleteSMSSender(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable: "+err.Error())
 			return
 		}
+		u := a.currentUSBAT()
+		if u == nil {
+			writeError(w, http.StatusServiceUnavailable, "AT serial port is unavailable")
+			return
+		}
 		memories := make([]string, 0, len(indicesByMemory))
 		for memory := range indicesByMemory {
 			memories = append(memories, memory)
 		}
 		sort.Strings(memories)
 		for _, memory := range memories {
-			if _, err := a.usbAT.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
+			if _, err := u.Command(fmt.Sprintf(`AT+CPMS="%s","%s","%s"`, memory, memory, memory), 5*time.Second); err != nil {
 				writeError(w, http.StatusBadGateway, "select storage: "+err.Error())
 				return
 			}
@@ -1739,7 +1943,7 @@ func (a *app) deleteSMSSender(w http.ResponseWriter, r *http.Request) {
 			}
 			sort.Sort(sort.Reverse(sort.IntSlice(indices)))
 			for _, index := range indices {
-				if _, err := a.usbAT.Command(fmt.Sprintf("AT+CMGD=%d", index), 10*time.Second); err != nil {
+				if _, err := u.Command(fmt.Sprintf("AT+CMGD=%d", index), 10*time.Second); err != nil {
 					writeError(w, http.StatusBadGateway, fmt.Sprintf("delete %s index %d: %v", memory, index, err))
 					return
 				}
@@ -1882,6 +2086,9 @@ func (a *app) clearSMS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) runATCommand(command string, timeout time.Duration) (string, error) {
+	if a.atCommandHook != nil {
+		return a.atCommandHook(command, timeout)
+	}
 	// Enabling/disabling the module UAC route can briefly re-enumerate the USB
 	// gadget. Hold ordinary AT traffic until that transition is verified so a
 	// polling request cannot misclassify the expected blip as physical removal.
@@ -1891,11 +2098,12 @@ func (a *app) runATCommand(command string, timeout time.Duration) (string, error
 			a.voiceUSBTransition.RUnlock()
 			return "", err
 		}
-		if a.usbAT == nil {
+		u := a.currentUSBAT()
+		if u == nil {
 			a.voiceUSBTransition.RUnlock()
 			return "", errors.New("AT serial port is unavailable")
 		}
-		response, err := a.usbAT.Command(command, timeout)
+		response, err := u.Command(command, timeout)
 		a.voiceUSBTransition.RUnlock()
 		if err != nil {
 			a.resetUSBATIfGone(err)
@@ -1916,17 +2124,26 @@ func (a *app) runSensitiveATCommand(command, redacted string, timeout time.Durat
 }
 
 func (a *app) runSensitiveATCommandChecked(command, redacted string, timeout time.Duration, beforeWrite func() error) (string, error) {
+	if a.atCommandHook != nil {
+		if beforeWrite != nil {
+			if err := beforeWrite(); err != nil {
+				return "", err
+			}
+		}
+		return a.atCommandHook(command, timeout)
+	}
 	a.voiceUSBTransition.RLock()
 	if a.modem == nil {
 		if err := a.ensureUSBAT(); err != nil {
 			a.voiceUSBTransition.RUnlock()
 			return "", err
 		}
-		if a.usbAT == nil {
+		u := a.currentUSBAT()
+		if u == nil {
 			a.voiceUSBTransition.RUnlock()
 			return "", errors.New("AT serial port is unavailable")
 		}
-		response, err := a.usbAT.CommandChecked(command, timeout, beforeWrite)
+		response, err := u.CommandChecked(command, timeout, beforeWrite)
 		a.voiceUSBTransition.RUnlock()
 		if err != nil {
 			a.resetUSBATIfGone(err)
@@ -1981,11 +2198,12 @@ func (a *app) sendUSBATSMS(phone, message string) (int, error) {
 	if err := a.ensureUSBAT(); err != nil {
 		return 0, err
 	}
-	if a.usbAT == nil {
+	u := a.currentUSBAT()
+	if u == nil {
 		return 0, errors.New("AT serial port is unavailable")
 	}
 
-	modeResponse, err := a.usbAT.Command("AT+CMGF=0", 5*time.Second)
+	modeResponse, err := u.Command("AT+CMGF=0", 5*time.Second)
 	if err != nil {
 		a.resetUSBATIfGone(err)
 		return 0, fmt.Errorf("set SMS PDU mode: %w", err)
@@ -2001,7 +2219,7 @@ func (a *app) sendUSBATSMS(phone, message string) (int, error) {
 	for i, tpdu := range tpdus {
 		pdu := append([]byte{0x00}, tpdu...)
 		payload := []byte(strings.ToUpper(hex.EncodeToString(pdu)) + "\x1a")
-		response, sendErr := a.usbAT.CommandWithPrompt(
+		response, sendErr := u.CommandWithPrompt(
 			fmt.Sprintf("AT+CMGS=%d", tpduLengths[i]),
 			payload,
 			45*time.Second,
@@ -2931,6 +3149,9 @@ func (a *app) rebootModule(w http.ResponseWriter, _ *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	if !callModeATResponseIsError(response) {
+		a.markUSBATDetached("manual module reboot")
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"accepted": true,

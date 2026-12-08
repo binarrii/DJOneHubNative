@@ -614,3 +614,198 @@ func TestResetUSBATIfGoneIgnoresSingleTimeoutWhenDevicePresent(t *testing.T) {
 		t.Fatal("expected detach on LIBUSB_ERROR_NO_DEVICE")
 	}
 }
+
+func readyTestATResponder(command string, _ time.Duration) (string, error) {
+	switch command {
+	case `AT+QCFG="USBCFG"`:
+		return "+QCFG: \"usbcfg\",0x2CA3,0x4006,1,1,1,1,1,1,1\r\nOK\r\n", nil
+	case `AT+QCFG="ims"`:
+		return "+QCFG: \"ims\",1,1\r\nOK\r\n", nil
+	case `AT+QCFG="volte_disable"`:
+		return "+QCFG: \"volte/disable\",0\r\nOK\r\n", nil
+	case "AT+QADBKEY?":
+		return "+QADBKEY: 28017138\r\nOK\r\n", nil
+	case "AT+CGSN":
+		return "866069053120521\r\nOK\r\n", nil
+	case "AT+CGMR", "ATI":
+		return "QDC507GLEFM21\r\nOK\r\n", nil
+	default:
+		return "OK\r\n", nil
+	}
+}
+
+func TestPostEnumerationADBSettleGateHoldsInspectAndAutoRecovers(t *testing.T) {
+	var probeCalls atomic.Int32
+	enumID := "0x2122000:0x10020da99"
+	application := &app{
+		dataDir:                    t.TempDir(),
+		adbReenumerationSettleWait: 80 * time.Millisecond,
+		atCommandHook:              readyTestATResponder,
+		usbDiscoverHook: func() *usbDeviceStatus {
+			return &usbDeviceStatus{
+				VendorID:      "2ca3",
+				ProductID:     "4006",
+				LocationID:    "0x2122000",
+				EnumerationID: enumID,
+				Interfaces: []usbInterfaceStatus{
+					{Number: 2, Class: 255},
+					{Number: 6, Class: 255},
+				},
+			}
+		},
+		adbProbeHook: func() error {
+			probeCalls.Add(1)
+			return nil
+		},
+	}
+
+	// Simulate post-reboot / post-unplug detach followed by fresh enumeration.
+	application.markUSBATDetached("simulated reboot")
+
+	duringSettle := application.currentCallModeStatus()
+	if duringSettle.State != "verifying_usb" {
+		t.Fatalf("state during settle = %q, want verifying_usb (detail=%q)", duringSettle.State, duringSettle.Detail)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 ADB probes during post-enumeration settle window, got %d", probeCalls.Load())
+	}
+
+	// After the settle delay elapses, the next poll must automatically probe ADB
+	// and advance out of verifying_usb (here to needs_download since temp dir has no runtime).
+	time.Sleep(95 * time.Millisecond)
+	afterSettle := application.currentCallModeStatus()
+	if probeCalls.Load() != 1 {
+		t.Fatalf("expected 1 ADB probe after settle elapsed, got %d", probeCalls.Load())
+	}
+	if afterSettle.State != "needs_download" {
+		t.Fatalf("state after settle = %q, want needs_download (detail=%q)", afterSettle.State, afterSettle.Detail)
+	}
+}
+
+func TestForeignUSBConflictBlocksEnableAndExplainsCulprit(t *testing.T) {
+	var probeCalls, rebootCalls atomic.Int32
+	application := &app{
+		dataDir: t.TempDir(),
+		atCommandHook: func(command string, timeout time.Duration) (string, error) {
+			if command == "AT+CFUN=1,1" {
+				rebootCalls.Add(1)
+			}
+			return readyTestATResponder(command, timeout)
+		},
+		usbDiscoverHook: func() *usbDeviceStatus {
+			return &usbDeviceStatus{
+				VendorID:      "2ca3",
+				ProductID:     "4006",
+				LocationID:    "0x2122000",
+				EnumerationID: "0x2122000:0x10020da23",
+				Interfaces: []usbInterfaceStatus{
+					{Number: 2, Class: 255, ExclusiveOwner: fmt.Sprintf("pid %d, djonehubd", os.Getpid())},
+					{Number: 3, Class: 255, ExclusiveOwner: "pid 5496, djonehub-macos"},
+					{Number: 4, Class: 2, ExclusiveOwner: "AppleUserECM"},
+					{Number: 6, Class: 255},
+				},
+			}
+		},
+		adbProbeHook: func() error {
+			probeCalls.Add(1)
+			return nil
+		},
+	}
+
+	inspected := application.inspectCallMode()
+	if inspected.State != "needs_interface_recovery" {
+		t.Fatalf("inspected.State = %q, want needs_interface_recovery", inspected.State)
+	}
+	if !strings.Contains(inspected.Detail, "djonehub-macos") || !strings.Contains(inspected.Detail, "com.jamie.djonehub") {
+		t.Fatalf("expected culprit guidance in inspect detail, got %q", inspected.Detail)
+	}
+	if !inspected.ADBAuthorizationRequired || !inspected.RequiresADBAuthorizationConfirmation {
+		t.Fatalf("expected authorization confirmation flags on conflict status: %#v", inspected)
+	}
+
+	application.runCallModeEnable(true)
+	failed := application.callModeSnapshot()
+	if failed.State != "failed" {
+		t.Fatalf("runCallModeEnable state = %q, want failed", failed.State)
+	}
+	if !strings.Contains(failed.Detail, "djonehub-macos") {
+		t.Fatalf("expected culprit in failed detail, got %q", failed.Detail)
+	}
+	if probeCalls.Load() != 0 || rebootCalls.Load() != 0 {
+		t.Fatalf("expected 0 probes and 0 reboots under foreign conflict, got probe=%d reboot=%d", probeCalls.Load(), rebootCalls.Load())
+	}
+}
+
+func TestNeedsInterfaceRecoveryAfterRebootTimeoutSetsAuthorizationFlags(t *testing.T) {
+	var mu sync.Mutex
+	enumID := "0x2122000:0x1001"
+	rebooted := false
+	var firstPostRebootProbeAt, newEnumAt time.Time
+	var probeCount atomic.Int32
+
+	application := &app{
+		dataDir:                    t.TempDir(),
+		adbReenumerationSettleWait: 80 * time.Millisecond,
+		callModeRebootVerifyWait:   350 * time.Millisecond,
+		callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+			if command == "AT+CLCC" {
+				return "OK\r\n", nil
+			}
+			return "OK\r\n", nil
+		},
+		atCommandHook: func(command string, timeout time.Duration) (string, error) {
+			if command == "AT+CFUN=1,1" {
+				mu.Lock()
+				rebooted = true
+				enumID = "0x2122000:0x2002"
+				newEnumAt = time.Now()
+				mu.Unlock()
+				return "OK\r\n", nil
+			}
+			return readyTestATResponder(command, timeout)
+		},
+		usbDiscoverHook: func() *usbDeviceStatus {
+			mu.Lock()
+			currentEnum := enumID
+			mu.Unlock()
+			return &usbDeviceStatus{
+				VendorID:      "2ca3",
+				ProductID:     "4006",
+				LocationID:    "0x2122000",
+				EnumerationID: currentEnum,
+				Interfaces: []usbInterfaceStatus{
+					{Number: 2, Class: 255},
+					{Number: 6, Class: 255},
+				},
+			}
+		},
+		adbProbeHook: func() error {
+			mu.Lock()
+			isPostReboot := rebooted
+			if isPostReboot && firstPostRebootProbeAt.IsZero() {
+				firstPostRebootProbeAt = time.Now()
+			}
+			mu.Unlock()
+			probeCount.Add(1)
+			return errors.New("等待模块 ADB 数据超时（需要 24 字节，得到 0）")
+		},
+	}
+
+	application.runCallModeEnable(true)
+	finalStatus := application.callModeSnapshot()
+	if finalStatus.State != "needs_interface_recovery" {
+		t.Fatalf("final state = %q, want needs_interface_recovery (detail=%q)", finalStatus.State, finalStatus.Detail)
+	}
+	if !finalStatus.ADBAuthorizationRequired || !finalStatus.RequiresADBAuthorizationConfirmation {
+		t.Fatalf("missing authorization confirmation flags on timeout recovery status: %#v", finalStatus)
+	}
+	if probeCount.Load() < 2 {
+		t.Fatalf("expected pre-reboot and post-reboot ADB probes, got %d", probeCount.Load())
+	}
+	mu.Lock()
+	waited := firstPostRebootProbeAt.Sub(newEnumAt)
+	mu.Unlock()
+	if waited < 70*time.Millisecond {
+		t.Fatalf("post-reboot ADB probe fired too early after new enumeration: waited=%v, want >= 70ms", waited)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -267,6 +268,7 @@ func (a *app) prepareModuleVoiceRuntimeWithClient(adb adbRunner, directory strin
 		return errors.New(firstNonEmptyModuleVoice(strings.TrimSpace(output), errorText(err), "模块 PCM 桥自检失败"))
 	}
 	a.setModuleVoicePrepared(true)
+	log.Printf("module voice: runtime prepared (%s)", moduleVoiceVersion)
 	return nil
 }
 
@@ -294,6 +296,7 @@ func (a *app) startModuleVoiceRouteContext(ctx context.Context, directory string
 	}
 	if a.isModuleVoicePrepared() {
 		if _, status, checkErr := session.shell(moduleVoiceFastReadyCheckCommand(), 6*time.Second); checkErr != nil || status != 0 {
+			log.Printf("module voice: fast readiness check missed (status=%d err=%v); re-deploying runtime", status, checkErr)
 			a.setModuleVoicePrepared(false)
 			client, err := session.ensureOpen()
 			if err != nil {
@@ -349,6 +352,7 @@ func (a *app) startModuleVoiceRouteContext(ctx context.Context, directory string
 		}
 		if ready, _ := moduleVoiceRouteReadyWithShell(session.shell); ready {
 			a.setModuleVoiceRoute(true)
+			log.Printf("module voice: D4/UAC voice route is RUNNING")
 			return nil
 		}
 		select {
@@ -424,6 +428,7 @@ func (a *app) stopModuleVoiceRouteWithShell(runShell adbShellFunc) error {
 		output, status, err := runShell(cleanup, 8*time.Second)
 		if err == nil && status == 0 {
 			a.setModuleVoiceRoute(false)
+			log.Printf("module voice: D4/UAC voice route stopped and rolled back")
 			return nil
 		}
 		cleanupDetail = firstNonEmptyModuleVoice(strings.TrimSpace(output), errorText(err), fmt.Sprintf("清理命令返回状态 %d", status))

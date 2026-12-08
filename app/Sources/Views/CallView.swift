@@ -90,7 +90,8 @@ struct CallView: View {
         ) {
             Button(usbConfirmationActionTitle) {
                 store.enableCallMode(
-                    confirmADBAuthorization: mode?.requiresADBAuthorizationConfirmation == true)
+                    confirmADBAuthorization: mode?.requiresADBAuthorizationConfirmation == true
+                        || mode?.state == "needs_interface_recovery")
             }
             Button("取消", role: .cancel) {}
         } message: {

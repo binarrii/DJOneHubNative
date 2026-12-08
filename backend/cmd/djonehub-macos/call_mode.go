@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -629,10 +631,33 @@ func (a *app) inspectCallModeUnlocked() callModeStatus {
 		status.RequiresUSBConfirmation = true
 		return status
 	}
+	if conflict := a.detectForeignUSBConflict(); conflict != "" {
+		log.Printf("call mode: foreign USB interface conflict during inspect: %s", conflict)
+		status.State = "needs_interface_recovery"
+		status.Summary = "检测到外部进程占用模块 USB 接口"
+		status.Detail = conflict
+		status.ADBAuthorizationRequired = true
+		status.CanEnable = true
+		status.CanRetry = true
+		status.RequiresADBAuthorizationConfirmation = true
+		status.RequiresUSBConfirmation = true
+		return status
+	}
+	if remaining := a.adbSettleRemaining(); remaining > 0 {
+		status.State = "verifying_usb"
+		status.Summary = "正在等待模块 ADB 接口就绪"
+		status.Detail = fmt.Sprintf("模块刚完成枚举，正在等待 ADB daemon 稳定（约 %.0f 秒）后再验证语音通道。", math.Ceil(remaining.Seconds()))
+		return status
+	}
 	if adbErr := a.probeModuleADB(); adbErr != nil {
+		log.Printf("call mode: inspect ADB probe failed: %v", adbErr)
 		status.State = "needs_interface_recovery"
 		status.Summary = "ADB 接口已配置但没有响应"
-		status.Detail = adbErr.Error() + "；可重新提交本机计算的 ADB 授权、受控重启模块并验证，不会扩大 USB 配置。"
+		detail := adbErr.Error() + "；可重新提交本机计算的 ADB 授权、受控重启模块并验证，不会扩大 USB 配置。"
+		if conflict := a.detectForeignUSBConflict(); conflict != "" {
+			detail = conflict + "；" + detail
+		}
+		status.Detail = detail
 		status.ADBAuthorizationRequired = true
 		status.CanEnable = true
 		status.CanRetry = true
@@ -727,6 +752,12 @@ func (a *app) callModeEnableAPI(w http.ResponseWriter, r *http.Request) {
 
 func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 	defer a.endCallModeOperation()
+	if conflict := a.detectForeignUSBConflict(); conflict != "" {
+		log.Printf("call mode: aborting enable due to foreign USB conflict: %s", conflict)
+		a.failCallMode("检测到外部进程占用模块 USB 接口", conflict)
+		return
+	}
+	log.Printf("call mode: starting enable/recovery flow (confirm_adb_auth=%v)", confirmADBAuthorization)
 	response, err := a.runATCommand(`AT+QCFG="USBCFG"`, 5*time.Second)
 	if err != nil {
 		a.failCallMode("无法读取模块 USB 配置", err.Error())
@@ -907,12 +938,13 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 		status.Detail = "网络、短信和模块音频接口会短暂中断，通常需要 20–60 秒恢复。"
 	}
 	a.setCallModeStatus(status)
+	preRebootEnumID := a.currentUSBEnumerationID()
+	log.Printf("call mode: issuing AT+CFUN=1,1 reboot (pre_enum=%s, force_recovery=%v)", preRebootEnumID, forceRecoveryReboot)
 	rebootResponse, rebootErr := a.runATCommand("AT+CFUN=1,1", 5*time.Second)
 	if rebootErr == nil && callModeATResponseIsError(rebootResponse) {
 		a.failCallModeWithBackup("模块拒绝重启命令", rebootResponse, backupPath)
 		return
 	}
-	adbProbeNotBefore := time.Now().Add(callModeADBReenumerationSettleDelay)
 	a.markUSBATDetached("call mode USB composition reboot")
 	a.resetModuleVoiceState()
 	status = newCallModeStatus("verifying_usb", "正在等待模块重连并验证接口")
@@ -924,9 +956,37 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 	status.Detail = "将核对同一模块、完整 USB 配置、IMS/VoLTE 回读和真实 ADB root 接口。"
 	a.setCallModeStatus(status)
 
+	verifyTimeout := 150 * time.Second
+	if a.callModeRebootVerifyWait > 0 {
+		verifyTimeout = a.callModeRebootVerifyWait
+	}
+	pollInterval := 2 * time.Second
+	postAuthDelay := 2 * time.Second
+	if verifyTimeout < pollInterval {
+		pollInterval = 20 * time.Millisecond
+		postAuthDelay = 20 * time.Millisecond
+	}
+
 	var lastErr error
 	postRebootAuthorizationComplete := !authorizationPerformed
-	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+	triedPreAuthProbe := false
+	for deadline := time.Now().Add(verifyTimeout); time.Now().Before(deadline); time.Sleep(pollInterval) {
+		if a.modem == nil {
+			dev := a.currentUSBDevice()
+			if dev == nil {
+				lastErr = errors.New("正在等待模块重启后重新连接到 USB 总线")
+				continue
+			}
+			if preRebootEnumID != "" && dev.EnumerationID != "" && dev.EnumerationID == preRebootEnumID {
+				lastErr = errors.New("正在等待模块断开并重新枚举 USB 接口")
+				continue
+			}
+		}
+		if conflict := a.detectForeignUSBConflict(); conflict != "" {
+			log.Printf("call mode: foreign USB conflict after reboot: %s", conflict)
+			a.failCallModeWithBackup("重启后检测到外部进程抢占模块 USB 接口", conflict, backupPath)
+			return
+		}
 		check, err := a.runATCommand(`AT+QCFG="USBCFG"`, 4*time.Second)
 		if err != nil {
 			lastErr = err
@@ -959,33 +1019,53 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 			lastErr = errors.New("模块重连后的 IMEI 与配置前不一致")
 			continue
 		}
-		if remaining := time.Until(adbProbeNotBefore); remaining > 0 {
-			lastErr = fmt.Errorf("模块已重连，正在等待 ADB daemon 稳定（约 %.0f 秒）", remaining.Seconds())
+		if remaining := a.adbSettleRemaining(); remaining > 0 {
+			detail := fmt.Sprintf("模块已重连并通过配置回读，正在等待 ADB daemon 稳定（约 %.0f 秒）…", math.Ceil(remaining.Seconds()))
+			status.Detail = detail
+			a.setCallModeStatus(status)
+			lastErr = errors.New(detail)
 			continue
+		}
+		if original.hasADB() && !triedPreAuthProbe {
+			triedPreAuthProbe = true
+			if adbErr := a.probeModuleADB(); adbErr == nil {
+				log.Printf("call mode: post-reboot ADB probe succeeded without re-submitting QADBKEY")
+				a.finishCallModeAfterUSB(backupPath)
+				return
+			} else {
+				log.Printf("call mode: pre-auth post-reboot ADB probe failed: %v", adbErr)
+				lastErr = fmt.Errorf("模块配置已保存，但 ADB root 接口尚未就绪：%w", adbErr)
+			}
 		}
 		if !postRebootAuthorizationComplete {
 			status.Detail = "模块已重连；正在使用新的挑战值重新提交 ADB 授权，然后验证 root 通道。"
 			status.ADBAuthorizationAccepted = true
 			a.setCallModeStatus(status)
 			if authorizationErr := a.submitCallModeADBAuthorization(); authorizationErr != nil {
+				log.Printf("call mode: post-reboot QADBKEY submission failed: %v", authorizationErr)
 				a.failCallModeWithBackup("模块重启后未接受 ADB 授权", authorizationErr.Error(), backupPath)
 				return
 			}
+			log.Printf("call mode: post-reboot QADBKEY accepted; waiting %s before ADB probe", postAuthDelay)
 			postRebootAuthorizationComplete = true
-			adbProbeNotBefore = time.Now().Add(2 * time.Second)
+			time.Sleep(postAuthDelay)
 			lastErr = errors.New("模块已重新接受 ADB 授权，正在等待 daemon 应用")
 			continue
 		}
 		if adbErr := a.probeModuleADB(); adbErr == nil {
+			log.Printf("call mode: post-reboot ADB probe succeeded")
 			a.finishCallModeAfterUSB(backupPath)
 			return
 		} else {
+			log.Printf("call mode: post-reboot ADB probe retry failed: %v", adbErr)
 			lastErr = fmt.Errorf("模块配置已保存，但 ADB root 接口尚未就绪：%w", adbErr)
 			continue
 		}
 	}
+	log.Printf("call mode: post-reboot verification timed out: %v", lastErr)
 	status = newCallModeStatus("needs_interface_recovery", "模块重连后仍未完成通话接口验证")
 	status.Detail = firstCallModeDetail(lastErr, rebootErr)
+	status.ADBAuthorizationRequired = true
 	status.ADBEnabled = true
 	status.UACEnabled = true
 	status.VoiceConfigured = true
@@ -993,6 +1073,7 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 	status.DownloadedBytes = verifiedRuntimeBytes(a.runtimeDirectory())
 	status.CanEnable = true
 	status.CanRetry = true
+	status.RequiresADBAuthorizationConfirmation = true
 	status.RequiresUSBConfirmation = true
 	status.BackupPath = backupPath
 	a.setCallModeStatus(status)
@@ -1132,11 +1213,14 @@ func (a *app) prepareDownloadedRuntime(backupPath, source string) {
 	status.Source = source
 	status.BackupPath = backupPath
 	a.setCallModeStatus(status)
+	log.Printf("call mode: deploying and self-testing voice runtime (%s)", moduleVoiceVersion)
 	if err := a.prepareModuleVoiceRuntime(a.runtimeDirectory()); err != nil {
+		log.Printf("call mode: prepareModuleVoiceRuntime failed: %v", err)
 		a.failCallModeWithBackup("模块侧语音运行时准备失败", err.Error(), backupPath)
 		return
 	}
 	if err := a.selfTestModuleVoiceRoute(a.runtimeDirectory()); err != nil {
+		log.Printf("call mode: selfTestModuleVoiceRoute failed: %v", err)
 		a.failCallModeWithBackup("模块通话音频路由自检失败", err.Error(), backupPath)
 		return
 	}
@@ -1151,6 +1235,7 @@ func (a *app) prepareDownloadedRuntime(backupPath, source string) {
 	status.BackupPath = backupPath
 	status.Detail = "ADB、UAC、IMS/VoLTE、QDC507 驱动与 D4/UAC 路由启停自检均已通过。"
 	a.setCallModeStatus(status)
+	log.Printf("call mode: ready (%s)", moduleVoiceVersion)
 }
 
 func (a *app) updateCallModeDownloadProgress(source, fileName string, bytes int64) {
