@@ -13,6 +13,10 @@ import (
 	"time"
 )
 
+// Lock order (strict DAG):
+// callControlMu / callModeRefreshMu -> adbMu -> voiceUSBTransition -> moduleVoiceMu / callSessionMu / callModeMu
+// Never acquire callControlMu or callModeRefreshMu while holding adbMu, and never perform USB/ADB I/O while holding moduleVoiceMu.
+
 const (
 	moduleVoiceRemoteDirectory = "/tmp/djonehub-call"
 	moduleVoiceHelper          = "/tmp/djonehub-call/mavo-pcm-bridge.armv7"
@@ -22,7 +26,74 @@ const (
 	moduleVoiceCalibrationLog  = "/run/djonehub-alsaucm.log"
 )
 
+type adbShellFunc func(command string, timeout time.Duration) (string, int, error)
+
+type adbShellSession struct {
+	app    *app
+	client adbRunner
+}
+
+func (a *app) newADBShellSession() *adbShellSession {
+	return &adbShellSession{app: a}
+}
+
+func (a *app) openModuleADB() (adbRunner, error) {
+	if a.openADB != nil {
+		return a.openADB()
+	}
+	return openDJIUSBADB()
+}
+
+func (s *adbShellSession) ensureOpen() (adbRunner, error) {
+	if s.client != nil {
+		return s.client, nil
+	}
+	client, err := s.app.openModuleADB()
+	if err != nil {
+		return nil, err
+	}
+	s.client = client
+	return s.client, nil
+}
+
+func (s *adbShellSession) reconnectDelay() time.Duration {
+	if s.app.adbReconnectDelay > 0 {
+		return s.app.adbReconnectDelay
+	}
+	return 150 * time.Millisecond
+}
+
+func (s *adbShellSession) shell(command string, timeout time.Duration) (string, int, error) {
+	client, err := s.ensureOpen()
+	if err != nil {
+		return "", 0, err
+	}
+	output, status, err := client.shellChecked(command, timeout)
+	if err == nil {
+		return output, status, nil
+	}
+	s.close()
+	time.Sleep(s.reconnectDelay())
+	client, openErr := s.ensureOpen()
+	if openErr != nil {
+		return output, status, err
+	}
+	return client.shellChecked(command, timeout)
+}
+
+func (s *adbShellSession) close() {
+	if s.client != nil {
+		s.client.Close()
+		s.client = nil
+	}
+}
+
 func (a *app) probeModuleADB() error {
+	a.adbMu.Lock()
+	defer a.adbMu.Unlock()
+	if a.adbProbeHook != nil {
+		return a.adbProbeHook()
+	}
 	executable, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("定位 ADB 探测程序：%w", err)
@@ -74,16 +145,25 @@ func (a *app) resetModuleVoiceState() {
 }
 
 func (a *app) prepareModuleVoiceRuntime(directory string) error {
-	a.moduleVoiceMu.Lock()
-	defer a.moduleVoiceMu.Unlock()
+	a.adbMu.Lock()
+	defer a.adbMu.Unlock()
 	if err := verifyModuleVoiceRuntime(directory); err != nil {
 		return fmt.Errorf("本地语音运行时无效：%w", err)
 	}
-	adb, err := openDJIUSBADB()
+	adb, err := a.openModuleADB()
 	if err != nil {
 		return fmt.Errorf("打开模块 ADB：%w", err)
 	}
 	defer adb.Close()
+	return a.prepareModuleVoiceRuntimeWithClient(adb, directory)
+}
+
+// prepareModuleVoiceRuntimeWithClient deploys the runtime using an already-open
+// ADB client. Callers must hold adbMu and must not hold moduleVoiceMu.
+func (a *app) prepareModuleVoiceRuntimeWithClient(adb adbRunner, directory string) error {
+	if err := verifyModuleVoiceRuntime(directory); err != nil {
+		return fmt.Errorf("本地语音运行时无效：%w", err)
+	}
 
 	identity, status, err := adb.shellChecked("id -u", 8*time.Second)
 	if err != nil {
@@ -186,47 +266,104 @@ func (a *app) prepareModuleVoiceRuntime(directory string) error {
 	if err != nil || status != 0 {
 		return errors.New(firstNonEmptyModuleVoice(strings.TrimSpace(output), errorText(err), "模块 PCM 桥自检失败"))
 	}
-	a.moduleVoicePrepared = true
+	a.setModuleVoicePrepared(true)
 	return nil
 }
 
+func moduleVoiceFastReadyCheckCommand() string {
+	return "test -x '" + moduleVoiceHelper + "' && " +
+		moduleVoiceSoundDeviceChecks() +
+		" && test -c /dev/ttyGS0 && test -p /run/voc_svr && grep -q 'ACDB -> Sent VocProc Cal!' '" +
+		moduleVoiceCalibrationLog + "'"
+}
+
 func (a *app) startModuleVoiceRoute(directory string) error {
-	if err := a.prepareModuleVoiceRuntime(directory); err != nil {
+	return a.startModuleVoiceRouteContext(context.Background(), directory)
+}
+
+func (a *app) startModuleVoiceRouteContext(ctx context.Context, directory string) error {
+	a.adbMu.Lock()
+	defer a.adbMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
+	session := a.newADBShellSession()
+	defer session.close()
+	if _, err := session.ensureOpen(); err != nil {
+		return fmt.Errorf("打开模块 ADB：%w", err)
+	}
+	if a.isModuleVoicePrepared() {
+		if _, status, checkErr := session.shell(moduleVoiceFastReadyCheckCommand(), 6*time.Second); checkErr != nil || status != 0 {
+			a.setModuleVoicePrepared(false)
+			client, err := session.ensureOpen()
+			if err != nil {
+				return fmt.Errorf("打开模块 ADB：%w", err)
+			}
+			if err := a.prepareModuleVoiceRuntimeWithClient(client, directory); err != nil {
+				return err
+			}
+		}
+	} else {
+		client, err := session.ensureOpen()
+		if err != nil {
+			return fmt.Errorf("打开模块 ADB：%w", err)
+		}
+		if err := a.prepareModuleVoiceRuntimeWithClient(client, directory); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	a.voiceUSBTransition.Lock()
 	defer a.voiceUSBTransition.Unlock()
-	a.moduleVoiceMu.Lock()
-	defer a.moduleVoiceMu.Unlock()
-	if ready, _ := a.moduleVoiceRouteReady(); ready {
-		a.moduleVoiceRoute = true
+	if ready, _ := moduleVoiceRouteReadyWithShell(session.shell); ready {
+		a.setModuleVoiceRoute(true)
 		return nil
 	}
 	command := "rm -f '" + moduleVoiceRoutePID + "' '" + moduleVoiceRouteLog + "'; " +
 		"nohup '" + moduleVoiceHelper + "' --voice-route-session --verbose </dev/null >> '" + moduleVoiceRouteLog + "' 2>&1 & pid=$!; " +
 		"starttime=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); " +
 		"case \"$pid:$starttime\" in :*|*:|*[!0-9:]*) false;; *) printf '%s %s\\n' \"$pid\" \"$starttime\" > '" + moduleVoiceRoutePID + "';; esac"
-	launchOutput, launchStatus, launchErr := a.moduleVoiceShell(command, 8*time.Second)
+	launchOutput, launchStatus, launchErr := session.shell(command, 8*time.Second)
 	launchDetail := ""
 	if launchErr != nil || launchStatus != 0 {
 		launchDetail = firstNonEmptyModuleVoice(strings.TrimSpace(launchOutput), errorText(launchErr), fmt.Sprintf("启动命令返回状态 %d", launchStatus))
 	}
 	// audio_enable=1 can briefly re-enumerate the USB gadget. The helper may
 	// already be healthy even when the launch shell reply was lost.
-	deadline := time.Now().Add(30 * time.Second)
+	routeTimeout := 30 * time.Second
+	if a.adbRouteStartTimeout > 0 {
+		routeTimeout = a.adbRouteStartTimeout
+	}
+	pollInterval := 250 * time.Millisecond
+	if routeTimeout < pollInterval {
+		pollInterval = 10 * time.Millisecond
+	}
+	deadline := time.Now().Add(routeTimeout)
 	for time.Now().Before(deadline) {
-		if ready, _ := a.moduleVoiceRouteReady(); ready {
-			a.moduleVoiceRoute = true
+		if err := ctx.Err(); err != nil {
+			_ = a.stopModuleVoiceRouteWithShell(session.shell)
+			return err
+		}
+		if ready, _ := moduleVoiceRouteReadyWithShell(session.shell); ready {
+			a.setModuleVoiceRoute(true)
 			return nil
 		}
-		time.Sleep(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			_ = a.stopModuleVoiceRouteWithShell(session.shell)
+			return ctx.Err()
+		case <-time.After(pollInterval):
+		}
 	}
-	logOutput, _, _ := a.moduleVoiceShell("test ! -f '"+moduleVoiceRouteLog+"' || tail -n 160 '"+moduleVoiceRouteLog+"'", 8*time.Second)
+	logOutput, _, _ := session.shell("test ! -f '"+moduleVoiceRouteLog+"' || tail -n 160 '"+moduleVoiceRouteLog+"'", 8*time.Second)
 	detail := strings.Join(nonEmptyStrings(launchDetail, strings.TrimSpace(logOutput)), "\n")
 	if detail == "" {
 		detail = "模块 D4/UAC 语音路由没有进入 RUNNING"
 	}
-	if cleanupErr := a.stopModuleVoiceRouteLocked(); cleanupErr != nil {
+	if cleanupErr := a.stopModuleVoiceRouteWithShell(session.shell); cleanupErr != nil {
 		detail += "\n自动回滚未完全确认：" + cleanupErr.Error()
 	}
 	return errors.New(detail)
@@ -243,16 +380,18 @@ func (a *app) selfTestModuleVoiceRoute(directory string) error {
 }
 
 func (a *app) stopModuleVoiceRoute(_ string) error {
+	a.adbMu.Lock()
+	defer a.adbMu.Unlock()
 	a.voiceUSBTransition.Lock()
 	defer a.voiceUSBTransition.Unlock()
-	a.moduleVoiceMu.Lock()
-	defer a.moduleVoiceMu.Unlock()
-	return a.stopModuleVoiceRouteLocked()
+	session := a.newADBShellSession()
+	defer session.close()
+	return a.stopModuleVoiceRouteWithShell(session.shell)
 }
 
-// stopModuleVoiceRouteLocked is also used by the failed-start rollback path;
-// callers must hold voiceUSBTransition and moduleVoiceMu.
-func (a *app) stopModuleVoiceRouteLocked() error {
+// stopModuleVoiceRouteWithShell is also used by the failed-start and canceled-start
+// rollback paths; callers must hold adbMu and voiceUSBTransition.
+func (a *app) stopModuleVoiceRouteWithShell(runShell adbShellFunc) error {
 	stopCommand := "helper_stopped=1; " +
 		"is_owned() { current_start=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); " +
 		"argv0=$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p'); " +
@@ -262,13 +401,13 @@ func (a *app) stopModuleVoiceRouteLocked() error {
 		"case \"$pid:$expected_start\" in :*|*:|*[!0-9:]*) true;; *) if is_owned; then kill -TERM \"$pid\" 2>/dev/null || true; " +
 		"n=0; while is_owned && test \"$n\" -lt 50; do sleep 0.1; n=$((n+1)); done; is_owned && helper_stopped=0 || true; fi;; esac; fi; " +
 		"test \"$helper_stopped\" -eq 1 && rm -f '" + moduleVoiceRoutePID + "'"
-	_, _, stopErr := a.moduleVoiceShell(stopCommand, 10*time.Second)
+	_, _, stopErr := runShell(stopCommand, 10*time.Second)
 	if stopErr != nil {
 		return stopErr
 	}
 	stopped := false
 	for index := 0; index < 20; index++ {
-		if ready, err := a.moduleVoiceRouteStopped(); err == nil && ready {
+		if ready, err := moduleVoiceRouteStoppedWithShell(runShell); err == nil && ready {
 			stopped = true
 			break
 		}
@@ -282,9 +421,9 @@ func (a *app) stopModuleVoiceRouteLocked() error {
 		"test \"$(cat /sys/class/android_usb/f_audio/audio_enable)\" = 0"
 	var cleanupDetail string
 	for index := 0; index < 5; index++ {
-		output, status, err := a.moduleVoiceShell(cleanup, 8*time.Second)
+		output, status, err := runShell(cleanup, 8*time.Second)
 		if err == nil && status == 0 {
-			a.moduleVoiceRoute = false
+			a.setModuleVoiceRoute(false)
 			return nil
 		}
 		cleanupDetail = firstNonEmptyModuleVoice(strings.TrimSpace(output), errorText(err), fmt.Sprintf("清理命令返回状态 %d", status))
@@ -293,16 +432,7 @@ func (a *app) stopModuleVoiceRouteLocked() error {
 	return errors.New(firstNonEmptyModuleVoice(cleanupDetail, "D4 helper 已退出，但 T/T/B 路由回滚未确认"))
 }
 
-func (a *app) moduleVoiceShell(command string, timeout time.Duration) (string, int, error) {
-	adb, err := openDJIUSBADB()
-	if err != nil {
-		return "", 0, err
-	}
-	defer adb.Close()
-	return adb.shellChecked(command, timeout)
-}
-
-func (a *app) moduleVoiceRouteReady() (bool, error) {
+func moduleVoiceRouteReadyWithShell(runShell adbShellFunc) (bool, error) {
 	command := "test -s '" + moduleVoiceRoutePID + "' && read pid expected_start < '" + moduleVoiceRoutePID + "' && " +
 		"test \"$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null)\" = \"$expected_start\" && " +
 		"test \"$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p')\" = '" + moduleVoiceHelper + "' && " +
@@ -311,20 +441,20 @@ func (a *app) moduleVoiceRouteReady() (bool, error) {
 		"test \"$(cat /sys/class/android_usb/f_audio/audio_enable)\" = 1 && " +
 		"grep -q '^state: RUNNING' /proc/asound/card0/pcm4p/sub0/status && " +
 		"grep -q '^state: RUNNING' /proc/asound/card0/pcm4c/sub0/status"
-	_, status, err := a.moduleVoiceShell(command, 8*time.Second)
+	_, status, err := runShell(command, 8*time.Second)
 	return err == nil && status == 0, err
 }
 
-func (a *app) moduleVoiceRouteStopped() (bool, error) {
+func moduleVoiceRouteStoppedWithShell(runShell adbShellFunc) (bool, error) {
 	command := "owned=0; if test -s '" + moduleVoiceRoutePID + "'; then read pid expected_start < '" + moduleVoiceRoutePID + "' || true; " +
 		"current_start=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); argv0=$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p'); " +
 		"args=$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null); if test \"$current_start\" = \"$expected_start\" && " +
 		"test \"$argv0\" = '" + moduleVoiceHelper + "' && printf '%s\\n' \"$args\" | grep -q '^--voice-route-session$'; then owned=1; else rm -f '" + moduleVoiceRoutePID + "'; fi; fi; test \"$owned\" -eq 0"
-	_, status, err := a.moduleVoiceShell(command, 8*time.Second)
+	_, status, err := runShell(command, 8*time.Second)
 	return err == nil && status == 0, err
 }
 
-func moduleVoiceSoundDevicesReady(adb *adbClient) (bool, error) {
+func moduleVoiceSoundDevicesReady(adb adbRunner) (bool, error) {
 	_, status, err := adb.shellChecked(moduleVoiceSoundDeviceChecks(), 8*time.Second)
 	return err == nil && status == 0, err
 }
@@ -334,7 +464,7 @@ func moduleVoiceSoundDeviceChecks() string {
 		"test -c '/dev/snd/pcmC0D5p' && test -c '/dev/snd/pcmC0D6c' && grep -Fq 'mdm9607-tomtom-i2s-snd-card' /proc/asound/cards"
 }
 
-func ensureModuleVoiceCalibration(adb *adbClient) error {
+func ensureModuleVoiceCalibration(adb adbRunner) error {
 	command := "owned=0; " +
 		"if test -s '" + moduleVoiceCalibrationPID + "'; then read pid expected_start < '" + moduleVoiceCalibrationPID + "' || true; " +
 		"current_start=$(cut -d ' ' -f 22 \"/proc/$pid/stat\" 2>/dev/null); argv0=$(tr '\\000' '\\n' < \"/proc/$pid/cmdline\" 2>/dev/null | sed -n '1p'); " +

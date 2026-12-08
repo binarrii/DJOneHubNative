@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -10,7 +12,10 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	modemruntime "github.com/iniwex5/vohive/internal/modem"
 )
@@ -336,5 +341,276 @@ func TestValidVoiceNumber(t *testing.T) {
 		if validVoiceNumber(number) {
 			t.Fatalf("invalid number accepted: %q", number)
 		}
+	}
+}
+
+func TestCallModeReadyForCallSkipsSubprobeOnHotPath(t *testing.T) {
+	dataDir := setupTestVoiceRuntimeDir(t)
+	var probeCalls, atCalls atomic.Int32
+	readyStatus := newCallModeStatus("ready", "通话模式已就绪")
+	readyStatus.ADBEnabled = true
+	readyStatus.UACEnabled = true
+	readyStatus.InterfacesReady = true
+	readyStatus.VoiceConfigured = true
+	readyStatus.RuntimeDownloaded = true
+
+	application := &app{
+		dataDir:             dataDir,
+		callMode:            readyStatus,
+		moduleVoicePrepared: true,
+		adbProbeHook: func() error {
+			probeCalls.Add(1)
+			return nil
+		},
+		callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+			atCalls.Add(1)
+			return "OK\r\n", nil
+		},
+	}
+
+	if err := application.callModeReadyForCall(); err != nil {
+		t.Fatalf("callModeReadyForCall failed: %v", err)
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 ADB subprobe calls on hot path, got %d", probeCalls.Load())
+	}
+	if atCalls.Load() != 0 {
+		t.Fatalf("expected 0 AT calls on hot path, got %d", atCalls.Load())
+	}
+}
+
+func TestCallModeRetryAndDownloadRejectConcurrentOperationWithoutProbing(t *testing.T) {
+	var probeCalls atomic.Int32
+	preparing := newCallModeStatus("preparing", "正在部署并验证模块侧语音运行时")
+	application := &app{
+		dataDir:           t.TempDir(),
+		callMode:          preparing,
+		callModeOperation: true,
+		adbProbeHook: func() error {
+			probeCalls.Add(1)
+			return errors.New("unexpected probe")
+		},
+	}
+
+	retryRec := httptest.NewRecorder()
+	application.callModeRetryAPI(retryRec, httptest.NewRequest(http.MethodPost, "/api/call-mode/retry", nil))
+	if retryRec.Code != http.StatusConflict {
+		t.Fatalf("retry status=%d body=%s, want 409", retryRec.Code, retryRec.Body.String())
+	}
+
+	downloadReq := httptest.NewRequest(http.MethodPost, "/api/call-mode/download", bytes.NewBufferString(`{"confirm":true,"source":"github"}`))
+	downloadRec := httptest.NewRecorder()
+	application.callModeDownloadAPI(downloadRec, downloadReq)
+	if downloadRec.Code != http.StatusConflict {
+		t.Fatalf("download status=%d body=%s, want 409", downloadRec.Code, downloadRec.Body.String())
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 probes while operation running, got %d", probeCalls.Load())
+	}
+	if got := application.callModeSnapshot().State; got != "preparing" {
+		t.Fatalf("callMode state overwritten to %q, want preparing", got)
+	}
+
+	// Non-idle call must also block retry before touching ADB.
+	application.endCallModeOperation()
+	application.callCommand = func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+		if command == "AT+CLCC" {
+			return "+CLCC: 1,0,0,0,0,\"10086\",129\r\nOK\r\n", nil
+		}
+		return "OK\r\n", nil
+	}
+	activeRetryRec := httptest.NewRecorder()
+	application.callModeRetryAPI(activeRetryRec, httptest.NewRequest(http.MethodPost, "/api/call-mode/retry", nil))
+	if activeRetryRec.Code != http.StatusConflict {
+		t.Fatalf("retry during active call status=%d body=%s, want 409", activeRetryRec.Code, activeRetryRec.Body.String())
+	}
+	if probeCalls.Load() != 0 {
+		t.Fatalf("expected 0 probes during active call retry rejection, got %d", probeCalls.Load())
+	}
+}
+
+func TestCallAudioStartCancelsAndRollsBackOnHangupRace(t *testing.T) {
+	dataDir := setupTestVoiceRuntimeDir(t)
+	readyStatus := newCallModeStatus("ready", "通话模式已就绪")
+	readyStatus.ADBEnabled = true
+	readyStatus.UACEnabled = true
+	readyStatus.InterfacesReady = true
+	readyStatus.VoiceConfigured = true
+	readyStatus.RuntimeDownloaded = true
+
+	var activeADB, maxConcurrentADB atomic.Int32
+	var cleanupRan atomic.Bool
+	var callActive atomic.Bool
+	callActive.Store(true)
+	enteredPoll := make(chan struct{}, 1)
+
+	trackEnter := func() {
+		cur := activeADB.Add(1)
+		for {
+			prev := maxConcurrentADB.Load()
+			if cur <= prev || maxConcurrentADB.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+	}
+	trackExit := func() {
+		activeADB.Add(-1)
+	}
+
+	application := &app{
+		dataDir:              dataDir,
+		callMode:             readyStatus,
+		moduleVoicePrepared:  true,
+		adbReconnectDelay:    time.Millisecond,
+		adbRouteStartTimeout: 5 * time.Second,
+		adbProbeHook: func() error {
+			trackEnter()
+			defer trackExit()
+			time.Sleep(15 * time.Millisecond)
+			return nil
+		},
+		callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+			switch command {
+			case "AT+CLCC":
+				if callActive.Load() {
+					return "+CLCC: 1,0,0,0,0,\"10086\",129\r\nOK\r\n", nil
+				}
+				return "OK\r\n", nil
+			case "ATH":
+				callActive.Store(false)
+				return "OK\r\n", nil
+			default:
+				return "OK\r\n", nil
+			}
+		},
+	}
+	application.openADB = func() (adbRunner, error) {
+		trackEnter()
+		return &fakeADBClient{
+			onShell: func(command string) (string, int, error) {
+				switch {
+				case strings.Contains(command, "ACDB -> Sent VocProc Cal!") && strings.Contains(command, "test -x"):
+					return "", 0, nil
+				case strings.Contains(command, "VoLTE route session active on hw:0,4"):
+					select {
+					case enteredPoll <- struct{}{}:
+					default:
+					}
+					return "", 1, nil
+				case strings.Contains(command, "echo 0 > /sys/class/android_usb/f_audio/audio_enable"):
+					cleanupRan.Store(true)
+					return "", 0, nil
+				default:
+					return "", 0, nil
+				}
+			},
+			closeCnt: nil,
+		}, nil
+	}
+	// Wrap openADB to decrement activeADB on Close().
+	rawOpen := application.openADB
+	application.openADB = func() (adbRunner, error) {
+		client, err := rawOpen()
+		if err != nil {
+			return nil, err
+		}
+		return &trackingADBRunner{adbRunner: client, onClose: trackExit}, nil
+	}
+
+	startRec := httptest.NewRecorder()
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		req := httptest.NewRequest(http.MethodPost, "/api/call/audio/start", nil)
+		application.callAudioStartAPI(startRec, req)
+	}()
+
+	<-enteredPoll
+
+	// Concurrently fire a probe and hangup while audio start holds adbMu.
+	var probeWG sync.WaitGroup
+	probeWG.Add(1)
+	go func() {
+		defer probeWG.Done()
+		_ = application.probeModuleADB()
+	}()
+
+	hangupRec := httptest.NewRecorder()
+	application.callHangup(hangupRec, httptest.NewRequest(http.MethodPost, "/api/call/hangup", nil))
+
+	wg.Wait()
+	probeWG.Wait()
+
+	if maxConcurrentADB.Load() > 1 {
+		t.Fatalf("concurrent ADB overlap detected: max active=%d, want <= 1", maxConcurrentADB.Load())
+	}
+	if startRec.Code != http.StatusConflict {
+		t.Fatalf("expected canceled audio start to return 409, got %d body=%s", startRec.Code, startRec.Body.String())
+	}
+	if hangupRec.Code != http.StatusOK {
+		t.Fatalf("hangup status=%d body=%s, want 200", hangupRec.Code, hangupRec.Body.String())
+	}
+	if !cleanupRan.Load() {
+		t.Fatal("expected module voice route cleanup to execute on hangup race")
+	}
+	application.moduleVoiceMu.Lock()
+	routeActive := application.moduleVoiceRoute
+	routeStarting := application.moduleVoiceRouteStarting
+	application.moduleVoiceMu.Unlock()
+	if routeActive || routeStarting {
+		t.Fatalf("orphan voice route state after hangup: active=%v starting=%v", routeActive, routeStarting)
+	}
+}
+
+type trackingADBRunner struct {
+	adbRunner
+	once    sync.Once
+	onClose func()
+}
+
+func (r *trackingADBRunner) Close() {
+	r.adbRunner.Close()
+	r.once.Do(r.onClose)
+}
+
+func TestResetUSBATIfGoneIgnoresSingleTimeoutWhenDevicePresent(t *testing.T) {
+	present := true
+	application := &app{
+		usbAT:               &usbAT{},
+		moduleVoicePrepared: true,
+		usbDevicePresent: func() bool {
+			return present
+		},
+	}
+	application.beginCall("out", "10086")
+
+	// Single AT read timeout while USB device is still present on the bus must
+	// not detach usbAT, wipe moduleVoicePrepared, or drop the active call.
+	application.resetUSBATIfGone(errors.New("USB AT command timed out without response"))
+	if application.usbAT == nil {
+		t.Fatal("usbAT unexpectedly detached on single timeout with device still present")
+	}
+	if !application.isModuleVoicePrepared() {
+		t.Fatal("moduleVoicePrepared unexpectedly cleared on single timeout")
+	}
+	if application.activeCallSession() == nil {
+		t.Fatal("active call session unexpectedly terminated on single timeout")
+	}
+
+	// Timeout when USB device actually disappeared must detach.
+	present = false
+	application.resetUSBATIfGone(errors.New("USB AT command timed out without response"))
+	if application.usbAT != nil || application.isModuleVoicePrepared() || application.activeCallSession() != nil {
+		t.Fatal("expected full detach when USB device disappeared on timeout")
+	}
+
+	// Explicit USB transport disconnect detaches even if inventory probe has not updated.
+	present = true
+	application.usbAT = &usbAT{}
+	application.setModuleVoicePrepared(true)
+	application.resetUSBATIfGone(errors.New("USB bulk read: LIBUSB_ERROR_NO_DEVICE"))
+	if application.usbAT != nil || application.isModuleVoicePrepared() {
+		t.Fatal("expected detach on LIBUSB_ERROR_NO_DEVICE")
 	}
 }

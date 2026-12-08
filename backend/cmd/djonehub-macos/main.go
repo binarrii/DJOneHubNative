@@ -118,10 +118,19 @@ type app struct {
 	callMode          callModeStatus
 	callModeOperation bool
 
-	moduleVoiceMu       sync.Mutex
-	voiceUSBTransition  sync.RWMutex
-	moduleVoicePrepared bool
-	moduleVoiceRoute    bool
+	adbMu                    sync.Mutex
+	moduleVoiceMu            sync.Mutex
+	voiceUSBTransition       sync.RWMutex
+	moduleVoicePrepared      bool
+	moduleVoiceRoute         bool
+	moduleVoiceRouteStarting bool
+
+	// 测试注入钩子（生产环境为 nil）
+	adbProbeHook         func() error
+	openADB              func() (adbRunner, error)
+	adbReconnectDelay    time.Duration
+	adbRouteStartTimeout time.Duration
+	usbDevicePresent     func() bool
 
 	// 来电事件缓存（URC 驱动），供通话状态查询在 CLCC 失败/无条目时兜底
 	callMu          sync.Mutex
@@ -412,7 +421,7 @@ func serve(instance *app, listen string) {
 	case <-ctx.Done():
 		log.Printf("DJOneHub is stopping")
 		instance.moduleVoiceMu.Lock()
-		voiceRouteActive := instance.moduleVoiceRoute
+		voiceRouteActive := instance.moduleVoiceRoute || instance.moduleVoiceRouteStarting
 		instance.moduleVoiceMu.Unlock()
 		if voiceRouteActive {
 			cleanupDone := make(chan struct{})
@@ -771,17 +780,28 @@ func (a *app) ensureUSBAT() error {
 	return nil
 }
 
+func (a *app) isUSBDevicePresent() bool {
+	if a.usbDevicePresent != nil {
+		return a.usbDevicePresent()
+	}
+	return a.currentUSBDevice() != nil
+}
+
 func (a *app) resetUSBATIfGone(err error) {
 	if err == nil || a.usbAT == nil {
 		return
 	}
 	text := strings.ToUpper(err.Error())
-	if !strings.Contains(text, "NO_DEVICE") &&
-		!strings.Contains(text, "NOT_FOUND") &&
-		!strings.Contains(text, "USB AT COMMAND TIMED OUT") {
+	if strings.Contains(text, "NO_DEVICE") ||
+		strings.Contains(text, "NOT_FOUND") ||
+		strings.Contains(text, "LIBUSB_ERROR_IO") ||
+		strings.Contains(text, "LIBUSB_ERROR_PIPE") {
+		a.markUSBATDetached(err.Error())
 		return
 	}
-	a.markUSBATDetached(err.Error())
+	if strings.Contains(text, "USB AT COMMAND TIMED OUT") && !a.isUSBDevicePresent() {
+		a.markUSBATDetached(err.Error())
+	}
 }
 
 // markUSBATDetached clears state belonging to a physically removed module.
@@ -2320,6 +2340,21 @@ func (a *app) endCall() {
 	a.endCallIfCurrent(nil)
 }
 
+func (a *app) activeCallSession() *callSession {
+	a.callSessionMu.Lock()
+	defer a.callSessionMu.Unlock()
+	if a.callSession == nil || a.callSession.ctx.Err() != nil {
+		return nil
+	}
+	return a.callSession
+}
+
+func (a *app) isCallSessionActive(expected *callSession) bool {
+	a.callSessionMu.Lock()
+	defer a.callSessionMu.Unlock()
+	return expected != nil && a.callSession == expected && expected.ctx.Err() == nil
+}
+
 func (a *app) endCallIfCurrent(expected *callSession) {
 	a.callSessionMu.Lock()
 	sess := a.callSession
@@ -2663,7 +2698,7 @@ func (a *app) callHangup(w http.ResponseWriter, _ *http.Request) {
 	// ATH 后模块通常也会发 NO CARRIER，endCall 幂等不会重复记录
 	a.endCall()
 	a.moduleVoiceMu.Lock()
-	voiceRouteActive := a.moduleVoiceRoute
+	voiceRouteActive := a.moduleVoiceRoute || a.moduleVoiceRouteStarting
 	a.moduleVoiceMu.Unlock()
 	warning := ""
 	if voiceRouteActive {

@@ -52,6 +52,7 @@ final class DashboardStore: ObservableObject {
     /// 防止轮询请求叠加：上次未完成时跳过本次
     private var refreshInFlight = false
     private var callModeRefreshInFlight = false
+    private var callStatusRefreshInFlight = false
 
     @Published var usbnetEnabled = false
     @Published var usbnetLoaded = false
@@ -176,6 +177,7 @@ final class DashboardStore: ObservableObject {
         callModeRestoreInFlight = false
         observedCallModeRestoreAt = nil
         callStatus = CallStatus(state: "idle", number: nil, incoming: false, active: false)
+        callStatusRefreshInFlight = false
         callAnswerInFlight = false
         incomingAt = nil
         IncomingCallCard.shared.hide()
@@ -187,9 +189,9 @@ final class DashboardStore: ObservableObject {
         timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let self, !self.networkRecovering else { return }
+                self.pollCallStatus()
                 guard self.audioActivationTask == nil else { return }
                 self.refresh()
-                self.pollCallStatus()
                 self.pollCallModeStatus()
             }
         }
@@ -710,7 +712,10 @@ final class DashboardStore: ObservableObject {
     /// 轮询通话状态（并入 2 秒刷新）
     func pollCallStatus() {
         guard case .running = backend.state else { return }
+        guard !callStatusRefreshInFlight else { return }
+        callStatusRefreshInFlight = true
         Task {
+            defer { callStatusRefreshInFlight = false }
             do {
                 let status: CallStatus = try await APIClient().get("api/call/status")
                 updateCallStatus(status)

@@ -18,6 +18,7 @@ final class BackendProcess: ObservableObject {
     private var process: Process?
     private var stdoutTask: Task<Void, Never>?
     private var stderrTask: Task<Void, Never>?
+    private var logWriter: RotatingLogWriter?
 
     let socketPath: String
     let logURL: URL
@@ -69,16 +70,28 @@ final class BackendProcess: ObservableObject {
             }
         }
 
+        logWriter?.close()
+        let writer = RotatingLogWriter(logURL: logURL, streamCount: 2)
+        logWriter = writer
+        let banner = "\n--- djonehubd starting at \(ISO8601DateFormatter().string(from: Date())) ---\n"
+        if let bannerData = banner.data(using: .utf8) {
+            writer.write(bannerData)
+        }
+
         stdoutTask = Task.detached(priority: .utility) { [weak self] in
-            self?.drain(outPipe.fileHandleForReading, to: .standardOutput)
+            self?.drain(outPipe.fileHandleForReading, to: .standardOutput, logWriter: writer)
         }
         stderrTask = Task.detached(priority: .utility) { [weak self] in
-            self?.drain(errPipe.fileHandleForReading, to: .standardError)
+            self?.drain(errPipe.fileHandleForReading, to: .standardError, logWriter: writer)
         }
 
         do {
             try proc.run()
         } catch {
+            writer.close()
+            if logWriter === writer {
+                logWriter = nil
+            }
             state = .failed("无法启动后端：\(error.localizedDescription)")
             return
         }
@@ -113,12 +126,132 @@ final class BackendProcess: ObservableObject {
         stderrTask?.cancel()
     }
 
-    private func drain(_ handle: FileHandle, to dest: FileHandle) {
+    private func drain(_ handle: FileHandle, to dest: FileHandle, logWriter: RotatingLogWriter) {
+        defer {
+            try? handle.close()
+            logWriter.finishStream()
+        }
         while true {
             let data = handle.availableData
             if data.isEmpty { break }
+            logWriter.write(data)
             try? dest.write(contentsOf: data)
         }
-        try? handle.close()
+    }
+}
+
+/// 线程安全、带大小轮转与 0600 权限约束的后端日志写入器。
+final class RotatingLogWriter: @unchecked Sendable {
+    let logURL: URL
+    let backupURL: URL
+    let maxBytes: UInt64
+
+    private let lock = NSLock()
+    private var fileHandle: FileHandle?
+    private var currentBytes: UInt64 = 0
+    private var remainingStreams: Int
+    private var closed = false
+
+    init(logURL: URL, maxBytes: UInt64 = 2 * 1024 * 1024, streamCount: Int = 2) {
+        self.logURL = logURL
+        self.backupURL = URL(fileURLWithPath: logURL.path + ".1")
+        self.maxBytes = maxBytes
+        self.remainingStreams = max(0, streamCount)
+        lock.lock()
+        openLocked(rotateIfOversized: true)
+        lock.unlock()
+    }
+
+    func write(_ data: Data) {
+        guard !data.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        guard !closed else { return }
+        if fileHandle == nil {
+            openLocked(rotateIfOversized: false)
+        }
+        if currentBytes > 0 && currentBytes + UInt64(data.count) > maxBytes {
+            rotateLocked()
+        }
+        guard let handle = fileHandle else { return }
+        do {
+            try handle.write(contentsOf: data)
+            currentBytes += UInt64(data.count)
+        } catch {
+            // 忽略单次写盘失败，避免阻塞子进程管道排空
+        }
+    }
+
+    func finishStream() {
+        lock.lock()
+        defer { lock.unlock() }
+        if remainingStreams > 0 {
+            remainingStreams -= 1
+        }
+        if remainingStreams == 0 {
+            closeLocked()
+        }
+    }
+
+    func close() {
+        lock.lock()
+        defer { lock.unlock() }
+        closeLocked()
+    }
+
+    private func openLocked(rotateIfOversized: Bool) {
+        let fm = FileManager.default
+        let dir = logURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if rotateIfOversized,
+           let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? NSNumber,
+           size.uint64Value >= maxBytes {
+            rotateFilesLocked()
+        }
+
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        } else {
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: logURL.path)
+        }
+
+        guard let handle = try? FileHandle(forWritingTo: logURL) else {
+            fileHandle = nil
+            currentBytes = 0
+            return
+        }
+        do {
+            currentBytes = try handle.seekToEnd()
+        } catch {
+            currentBytes = 0
+        }
+        fileHandle = handle
+    }
+
+    private func rotateLocked() {
+        try? fileHandle?.close()
+        fileHandle = nil
+        currentBytes = 0
+        rotateFilesLocked()
+        openLocked(rotateIfOversized: false)
+    }
+
+    private func rotateFilesLocked() {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: backupURL.path) {
+            try? fm.removeItem(at: backupURL)
+        }
+        if fm.fileExists(atPath: logURL.path) {
+            try? fm.moveItem(at: logURL, to: backupURL)
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+        }
+    }
+
+    private func closeLocked() {
+        closed = true
+        try? fileHandle?.close()
+        fileHandle = nil
     }
 }

@@ -41,8 +41,10 @@ type adbStream struct {
 }
 
 const (
-	adbMaxPayload = 4096
-	adbVersion    = 0x01000001
+	adbMaxPayload      = 4096
+	adbVersion         = 0x01000001
+	adbOpenMaxAttempts = 8
+	adbOpenRetryDelay  = 150 * time.Millisecond
 )
 
 var (
@@ -50,10 +52,57 @@ var (
 	errADBTimeout      = errors.New("adb timeout")
 )
 
+func isTransientADBOpenError(rc C.int) bool {
+	switch rc {
+	case C.LIBUSB_ERROR_ACCESS,
+		C.LIBUSB_ERROR_BUSY,
+		C.LIBUSB_ERROR_NO_DEVICE,
+		C.LIBUSB_ERROR_NOT_FOUND,
+		C.LIBUSB_ERROR_IO,
+		C.LIBUSB_ERROR_PIPE:
+		return true
+	default:
+		return false
+	}
+}
+
+func openDJIUSBADBWithRetry(
+	attempts int,
+	backoff time.Duration,
+	sleep func(time.Duration),
+	openOnce func() (*adbClient, bool, error),
+) (*adbClient, error) {
+	if attempts <= 0 {
+		attempts = 1
+	}
+	if sleep == nil {
+		sleep = time.Sleep
+	}
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		client, transient, err := openOnce()
+		if err == nil {
+			return client, nil
+		}
+		lastErr = err
+		if !transient || attempt == attempts-1 {
+			return nil, err
+		}
+		if backoff > 0 {
+			sleep(backoff)
+		}
+	}
+	return nil, lastErr
+}
+
 func openDJIUSBADB() (*adbClient, error) {
+	return openDJIUSBADBWithRetry(adbOpenMaxAttempts, adbOpenRetryDelay, time.Sleep, openDJIUSBADBOnce)
+}
+
+func openDJIUSBADBOnce() (*adbClient, bool, error) {
 	var ctx *C.libusb_context
 	if rc := C.libusb_init(&ctx); rc != 0 {
-		return nil, fmt.Errorf("libusb init: %s", usbErrorName(rc))
+		return nil, false, fmt.Errorf("libusb init: %s", usbErrorName(rc))
 	}
 	var handle *C.libusb_device_handle
 	identity := ""
@@ -66,19 +115,19 @@ func openDJIUSBADB() (*adbClient, error) {
 	}
 	if handle == nil {
 		C.libusb_exit(ctx)
-		return nil, errors.New("未找到 DJI/Quectel USB ADB 设备（2ca3:4006 或 2c7c:0125）")
+		return nil, true, errors.New("未找到 DJI/Quectel USB ADB 设备（2ca3:4006 或 2c7c:0125）")
 	}
 	dev := C.libusb_get_device(handle)
 	if dev == nil {
 		C.libusb_close(handle)
 		C.libusb_exit(ctx)
-		return nil, errors.New("libusb 设备句柄无效")
+		return nil, false, errors.New("libusb 设备句柄无效")
 	}
 	var config *C.struct_libusb_config_descriptor
 	if rc := C.libusb_get_active_config_descriptor(dev, &config); rc != 0 {
 		C.libusb_close(handle)
 		C.libusb_exit(ctx)
-		return nil, fmt.Errorf("读取 USB 配置描述符：%s", usbErrorName(rc))
+		return nil, isTransientADBOpenError(rc), fmt.Errorf("读取 USB 配置描述符：%s", usbErrorName(rc))
 	}
 	defer C.libusb_free_config_descriptor(config)
 
@@ -125,12 +174,19 @@ func openDJIUSBADB() (*adbClient, error) {
 	if target == nil {
 		C.libusb_close(handle)
 		C.libusb_exit(ctx)
-		return nil, fmt.Errorf("设备 %s 上没有找到 USB ADB 接口（interface 6/subclass 66）", identity)
+		return nil, true, fmt.Errorf("设备 %s 上没有找到 USB ADB 接口（interface 6/subclass 66）", identity)
 	}
 	if rc := C.libusb_claim_interface(handle, C.int(target.iface)); rc != 0 {
 		C.libusb_close(handle)
 		C.libusb_exit(ctx)
-		return nil, fmt.Errorf("占用 USB ADB interface %d：%s", target.iface, usbErrorName(rc))
+		if rc == C.LIBUSB_ERROR_ACCESS {
+			return nil, true, fmt.Errorf(
+				"占用 USB ADB interface %d：%s（接口正被其他 USB 句柄独占；若本机运行了 Android adb 服务，请执行 adb kill-server 后重试）",
+				target.iface,
+				usbErrorName(rc),
+			)
+		}
+		return nil, isTransientADBOpenError(rc), fmt.Errorf("占用 USB ADB interface %d：%s", target.iface, usbErrorName(rc))
 	}
 	return &adbClient{
 		ctx:              ctx,
@@ -140,7 +196,7 @@ func openDJIUSBADB() (*adbClient, error) {
 		endpointOut:      target.endpointOut,
 		remoteMaxPayload: adbMaxPayload,
 		nextLocalID:      1,
-	}, nil
+	}, false, nil
 }
 
 func (a *adbClient) Close() {

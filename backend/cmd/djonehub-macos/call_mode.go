@@ -27,6 +27,12 @@ const (
 	callModeADBReenumerationSettleDelay = 35 * time.Second
 )
 
+type adbRunner interface {
+	shellChecked(command string, timeout time.Duration) (string, int, error)
+	push(data []byte, remotePath string, mode uint32, timeout time.Duration) error
+	Close()
+}
+
 type moduleVoiceFile struct {
 	Name   string
 	Size   int64
@@ -515,6 +521,30 @@ func (a *app) isModuleVoicePrepared() bool {
 	return a.moduleVoicePrepared
 }
 
+func (a *app) setModuleVoicePrepared(prepared bool) {
+	a.moduleVoiceMu.Lock()
+	a.moduleVoicePrepared = prepared
+	a.moduleVoiceMu.Unlock()
+}
+
+func (a *app) setModuleVoiceRoute(active bool) {
+	a.moduleVoiceMu.Lock()
+	a.moduleVoiceRoute = active
+	a.moduleVoiceMu.Unlock()
+}
+
+func (a *app) setModuleVoiceRouteStarting(starting bool) {
+	a.moduleVoiceMu.Lock()
+	a.moduleVoiceRouteStarting = starting
+	a.moduleVoiceMu.Unlock()
+}
+
+func (a *app) isCallModeOperationRunning() bool {
+	a.callModeMu.RLock()
+	defer a.callModeMu.RUnlock()
+	return a.callModeOperation
+}
+
 func (a *app) inspectCallMode() callModeStatus {
 	a.callModeRefreshMu.Lock()
 	defer a.callModeRefreshMu.Unlock()
@@ -1001,6 +1031,10 @@ func (a *app) callModeDownloadAPI(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "下载来源必须是 github 或 relay")
 		return
 	}
+	if a.isCallModeOperationRunning() {
+		writeError(w, http.StatusConflict, "通话模式正在执行其他操作")
+		return
+	}
 	inspection := a.inspectCallMode()
 	if inspection.State != "needs_download" {
 		a.setCallModeStatus(inspection)
@@ -1026,6 +1060,14 @@ func (a *app) callModeDownloadAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *app) callModeRetryAPI(w http.ResponseWriter, _ *http.Request) {
+	if a.isCallModeOperationRunning() {
+		writeError(w, http.StatusConflict, "通话模式正在执行其他操作")
+		return
+	}
+	if call := a.currentCallState(); call.State != "idle" {
+		writeError(w, http.StatusConflict, "通话或呼叫进行中，不能重新部署并自检语音运行时")
+		return
+	}
 	inspection := a.inspectCallMode()
 	if inspection.State != "ready" {
 		a.setCallModeStatus(inspection)
@@ -1295,9 +1337,20 @@ func (a *app) callModeInterfacesReady() (bool, error) {
 func (a *app) callModeReadyForCall() error {
 	a.callModeMu.RLock()
 	operationRunning := a.callModeOperation
+	state := a.callMode.State
+	interfacesReady := a.callMode.InterfacesReady && a.callMode.ADBEnabled && a.callMode.UACEnabled && a.callMode.VoiceConfigured
 	a.callModeMu.RUnlock()
 	if operationRunning {
 		return errors.New("模块配置或通话模式正在变更，请等待操作完成")
+	}
+	if err := verifyModuleVoiceRuntime(a.runtimeDirectory()); err != nil {
+		return errors.New("请先在通话页面下载并准备语音运行时")
+	}
+	if !a.isModuleVoicePrepared() {
+		return errors.New("模块侧语音运行时尚未部署完成，请等待通话页面显示已就绪")
+	}
+	if state == "ready" && interfacesReady {
+		return nil
 	}
 	ready, err := a.callModeInterfacesReady()
 	if err != nil {
@@ -1306,22 +1359,42 @@ func (a *app) callModeReadyForCall() error {
 	if !ready {
 		return errors.New("请先在通话页面开启通话模式")
 	}
-	if err := verifyModuleVoiceRuntime(a.runtimeDirectory()); err != nil {
-		return errors.New("请先在通话页面下载并准备语音运行时")
-	}
-	if !a.isModuleVoicePrepared() {
-		return errors.New("模块侧语音运行时尚未部署完成，请等待通话页面显示已就绪")
-	}
 	return nil
 }
 
-func (a *app) callAudioStartAPI(w http.ResponseWriter, _ *http.Request) {
+func (a *app) callAudioStartAPI(w http.ResponseWriter, r *http.Request) {
 	if err := a.callModeReadyForCall(); err != nil {
 		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
-	if err := a.startModuleVoiceRoute(a.runtimeDirectory()); err != nil {
+	if call := a.currentCallState(); call.State != "active" {
+		writeError(w, http.StatusConflict, "当前没有通话中的呼叫，未启动通话音频路由")
+		return
+	}
+	sess := a.activeCallSession()
+	if sess == nil {
+		writeError(w, http.StatusConflict, "通话已结束，未启动通话音频路由")
+		return
+	}
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stopCancel := context.AfterFunc(sess.ctx, cancel)
+	defer stopCancel()
+
+	a.setModuleVoiceRouteStarting(true)
+	defer a.setModuleVoiceRouteStarting(false)
+
+	if err := a.startModuleVoiceRouteContext(ctx, a.runtimeDirectory()); err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+			writeError(w, http.StatusConflict, "通话音频启动已取消")
+			return
+		}
 		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if ctx.Err() != nil || !a.isCallSessionActive(sess) {
+		_ = a.stopModuleVoiceRoute(a.runtimeDirectory())
+		writeError(w, http.StatusConflict, "通话已结束，已回滚模块通话音频路由")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"started": true, "runtime_version": moduleVoiceVersion})

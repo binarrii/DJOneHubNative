@@ -2,9 +2,17 @@
 
 package main
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 func (a *app) probeModuleADB() error {
+	a.adbMu.Lock()
+	defer a.adbMu.Unlock()
+	if a.adbProbeHook != nil {
+		return a.adbProbeHook()
+	}
 	return errors.New("模块 ADB 仅在 macOS cgo 版本可用")
 }
 
@@ -24,6 +32,10 @@ func (a *app) prepareModuleVoiceRuntime(_ string) error {
 }
 
 func (a *app) startModuleVoiceRoute(_ string) error {
+	return errors.New("模块侧语音路由仅在 macOS cgo 版本可用")
+}
+
+func (a *app) startModuleVoiceRouteContext(_ context.Context, _ string) error {
 	return errors.New("模块侧语音路由仅在 macOS cgo 版本可用")
 }
 
