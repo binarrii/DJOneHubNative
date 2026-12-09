@@ -167,8 +167,23 @@ targets:
             /usr/bin/codesign --force --sign - --timestamp=none "$code"
           done
 
-          # 增量构建时 Xcode 可能跳过外层签名；重新封装资源签名，首次构建仍会由 Xcode 最终签名覆盖。
+          # 增量构建时 Xcode 可能跳过外层签名；写入 Git 递增构建号与短提交哈希并重新封装签名，首次构建仍会由 Xcode 最终签名覆盖。
           APP_BUNDLE="${TARGET_BUILD_DIR}/${WRAPPER_NAME}"
+          INFO_PLIST="${APP_BUNDLE}/Contents/Info.plist"
+          if [ -f "${INFO_PLIST}" ] && command -v git >/dev/null 2>&1 && git -C "${PROJECT_DIR}" rev-parse --git-dir >/dev/null 2>&1; then
+            GIT_COUNT=$(git -C "${PROJECT_DIR}" rev-list --count HEAD 2>/dev/null || true)
+            GIT_SHA=$(git -C "${PROJECT_DIR}" rev-parse --short=7 HEAD 2>/dev/null || true)
+            if [ -n "${GIT_SHA}" ]; then
+              if ! git -C "${PROJECT_DIR}" diff --quiet HEAD -- 2>/dev/null; then
+                GIT_SHA="${GIT_SHA}-dirty"
+              fi
+              /usr/libexec/PlistBuddy -c "Delete :DJOneHubGitCommit" "${INFO_PLIST}" 2>/dev/null || true
+              /usr/libexec/PlistBuddy -c "Add :DJOneHubGitCommit string ${GIT_SHA}" "${INFO_PLIST}"
+            fi
+            if [ -n "${GIT_COUNT}" ]; then
+              /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GIT_COUNT}" "${INFO_PLIST}"
+            fi
+          fi
           if [ -d "${APP_BUNDLE}" ]; then
             /usr/bin/codesign --force --sign - --timestamp=none "${APP_BUNDLE}"
           fi

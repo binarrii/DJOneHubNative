@@ -236,6 +236,21 @@ final class UpdateChecker: ObservableObject {
         Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "-"
     }
 
+    var gitCommit: String? {
+        guard let raw = Bundle.main.infoDictionary?["DJOneHubGitCommit"] as? String else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    var versionSummaryText: String {
+        if let gitCommit {
+            return "版本 \(currentVersion)（构建 \(buildNumber) · \(gitCommit)）"
+        }
+        return "版本 \(currentVersion)（构建 \(buildNumber)）"
+    }
+
     /// 是否存在可用更新（已被跳过的版本不计入）
     var updateAvailable: Bool {
         guard hasNewerVersion else { return false }

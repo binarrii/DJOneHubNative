@@ -20,7 +20,7 @@ struct AboutView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "DJOneHub")
                                     .font(.headline)
-                                Text("版本 \(updateChecker.currentVersion)（构建 \(updateChecker.buildNumber)）")
+                                Text(updateChecker.versionSummaryText)
                                     .font(.callout).foregroundStyle(.secondary)
                                 Text("构建于 \(buildDateText)")
                                     .font(.caption).foregroundStyle(.tertiary)
