@@ -261,7 +261,7 @@ struct GroupedValueText: View {
 
     var body: some View {
         Text(value)
-            .font(.callout)
+            .font(.callout.monospacedDigit())
             .foregroundStyle(.secondary)
     }
 }

@@ -53,8 +53,8 @@ jobs:
           XCODE_BUILD() {
             xcodebuild -project DJOneHubNative.xcodeproj -scheme DJOneHubNative \
               -configuration Release -destination 'platform=macOS' \
-              -derivedDataPath build/DerivedData ARCHS="$1" CODE_SIGN_IDENTITY="-" \
-              MARKETING_VERSION="$VERSION" build
+              -derivedDataPath build/DerivedData ARCHS="$1" ONLY_ACTIVE_ARCH=NO \
+              CODE_SIGN_IDENTITY="-" MARKETING_VERSION="$VERSION" build
           }
           XCODE_BUILD "arm64 x86_64"
           cp -R build/DerivedData/Build/Products/Release/DJOneHub.app dist/DJOneHub.app
@@ -92,6 +92,10 @@ jobs:
 
             echo "verified minos $EXPECTED_MINOS: $binary"
           }
+
+          lipo -verify_arch arm64 x86_64 dist/DJOneHub.app/Contents/MacOS/DJOneHub
+          lipo -verify_arch arm64 dist/DJOneHub-arm64.app/Contents/MacOS/DJOneHub
+          lipo -verify_arch x86_64 dist/DJOneHub-x86_64.app/Contents/MacOS/DJOneHub
 
           for app in \
             dist/DJOneHub.app \

@@ -21,7 +21,7 @@ struct AboutView: View {
                                 Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "DJOneHub")
                                     .font(.headline)
                                 Text(updateChecker.versionSummaryText)
-                                    .font(.callout).foregroundStyle(.secondary)
+                                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                                 Text("构建于 \(buildDateText)")
                                     .font(.caption).foregroundStyle(.tertiary)
                             }
@@ -81,7 +81,7 @@ struct AboutView: View {
                                             .font(.caption)
                                     }
                                 }
-                                .foregroundStyle(updateChecker.hasNewerVersion ? Color.accentColor : Color.primary)
+                                .foregroundStyle(updateChecker.hasNewerVersion ? Color.accentColor : Color.secondary)
                             }
                         }
                         .contentShape(Rectangle())

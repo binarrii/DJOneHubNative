@@ -244,11 +244,36 @@ final class UpdateChecker: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    var binaryArchitecture: String {
+        if let architectures = Bundle.main.executableArchitectures?.map(\.intValue),
+           !architectures.isEmpty {
+            let archSet = Set(architectures)
+            let hasARM64 = archSet.contains(NSBundleExecutableArchitectureARM64)
+            let hasX86_64 = archSet.contains(NSBundleExecutableArchitectureX86_64)
+            if hasARM64 && hasX86_64 {
+                return "Universal"
+            }
+            if hasARM64 {
+                return "arm64"
+            }
+            if hasX86_64 {
+                return "x86_64"
+            }
+        }
+        #if arch(arm64)
+        return "arm64"
+        #elseif arch(x86_64)
+        return "x86_64"
+        #else
+        return "未知架构"
+        #endif
+    }
+
     var versionSummaryText: String {
         if let gitCommit {
-            return "版本 \(currentVersion)（构建 \(buildNumber) · \(gitCommit)）"
+            return "版本 \(currentVersion) · \(binaryArchitecture)（构建 \(buildNumber) · \(gitCommit)）"
         }
-        return "版本 \(currentVersion)（构建 \(buildNumber)）"
+        return "版本 \(currentVersion) · \(binaryArchitecture)（构建 \(buildNumber)）"
     }
 
     /// 是否存在可用更新（已被跳过的版本不计入）
