@@ -211,13 +211,151 @@ func (m *Manager) QuerySMSC() (string, error) {
 	return parseCSCA(resp), nil
 }
 
-// QueryMSISDN 查询本机号码 (AT+CNUM)
+// QueryMSISDN 查询本机号码（先 AT+CNUM，再回退 AT+CRSM 读取 EF_MSISDN 0x6F40）
 func (m *Manager) QueryMSISDN() (string, error) {
-	resp, err := m.ExecuteATSilent("AT+CNUM", 2*time.Second)
-	if err != nil {
-		return "", err
+	num, complete := QueryMSISDNByAT(m.ExecuteATSilent)
+	if !complete {
+		return "", fmt.Errorf("query MSISDN failed")
 	}
-	return parseCNUM(resp), nil
+	return num, nil
+}
+
+// QueryMSISDNByAT 通过无状态 AT 执行器读取 SIM 卡内本机号码：
+// 1. 优先执行 AT+CNUM；
+// 2. 为空时回退通过 AT+CRSM 读取 EF_MSISDN (0x6F40 / 28480)；
+// complete=true 表示 AT 通道正常响应（卡内确无号码也可安全缓存），
+// complete=false 表示发生传输异常（调用方可冷却后重试）。
+func QueryMSISDNByAT(exec func(cmd string, timeout time.Duration) (string, error)) (number string, complete bool) {
+	if exec == nil {
+		return "", false
+	}
+
+	sawTransportOK := false
+
+	// Phase 1: AT+CNUM
+	if cnumResp, err := exec("AT+CNUM", 2*time.Second); err == nil {
+		sawTransportOK = true
+		if n := ParseCNUM(cnumResp); n != "" {
+			return n, true
+		}
+	}
+
+	isTerminalCRSMErr := func(sw1, sw2 int, ok bool) bool {
+		if !ok {
+			return false
+		}
+		if sw1 == 0x6A && (sw2 == 0x81 || sw2 == 0x82 || sw2 == 0x83) {
+			return true
+		}
+		if sw1 == 0x69 {
+			return true
+		}
+		return false
+	}
+
+	runCRSM := func(cmd string) (sw1, sw2 int, hexData string, ok bool, err error) {
+		resp, execErr := exec(cmd, 2*time.Second)
+		if execErr != nil {
+			return 0, 0, "", false, execErr
+		}
+		sawTransportOK = true
+		sw1, sw2, hexData, ok = ParseCRSM(resp)
+		return sw1, sw2, hexData, ok, nil
+	}
+
+	readRecord := func(rec, length int) (decoded string, readOK bool, exactLen int, terminal bool, err error) {
+		sw1, sw2, hexData, ok, execErr := runCRSM(fmt.Sprintf("AT+CRSM=178,%d,%d,4,%d", efMSISDN, rec, length))
+		if execErr != nil {
+			return "", false, 0, false, execErr
+		}
+		if isTerminalCRSMErr(sw1, sw2, ok) {
+			return "", false, 0, true, nil
+		}
+		if ok && (sw1 == 0x67 || sw1 == 0x6C) && sw2 >= 14 && sw2 <= 128 {
+			return "", false, sw2, false, nil
+		}
+		if ok && sw1 == 0x90 && sw2 == 0x00 && len(hexData) >= 28 {
+			raw, decErr := hex.DecodeString(hexData)
+			if decErr == nil {
+				return DecodeEFMSISDNRecord(raw), true, 0, false, nil
+			}
+		}
+		return "", false, 0, false, nil
+	}
+
+	// Phase 2a: GET RESPONSE (192) 获取 EF_MSISDN 记录长度与条数
+	sw1, sw2, hexData, ok, err := runCRSM(fmt.Sprintf("AT+CRSM=192,%d,0,0,15", efMSISDN))
+	if err == nil {
+		if isTerminalCRSMErr(sw1, sw2, ok) {
+			return "", true
+		}
+		if ok && (sw1 == 0x90 || sw1 == 0x91) && len(hexData) > 0 {
+			if rawMeta, decErr := hex.DecodeString(hexData); decErr == nil {
+				if recLen, numRecs, metaOK := ParseEFMSISDNRecordMeta(rawMeta); metaOK && recLen >= 14 && recLen <= 128 {
+					maxRec := numRecs
+					if maxRec < 1 {
+						maxRec = 1
+					}
+					if maxRec > 4 {
+						maxRec = 4
+					}
+					for rec := 1; rec <= maxRec; rec++ {
+						n, readOK, _, terminal, recErr := readRecord(rec, recLen)
+						if recErr != nil && !sawTransportOK {
+							return "", false
+						}
+						if terminal {
+							break
+						}
+						if readOK && n != "" {
+							return n, true
+						}
+					}
+					return "", sawTransportOK
+				}
+			}
+		}
+	}
+
+	// Phase 2b: GET RESPONSE 未给出长度，先尝试 P3=0（部分高通/移远固件自动返回完整记录）
+	n, readOK, exactLen, terminal, recErr := readRecord(1, 0)
+	if terminal {
+		return "", true
+	}
+	if readOK {
+		return n, true
+	}
+	if exactLen > 0 {
+		n2, readOK2, _, _, _ := readRecord(1, exactLen)
+		if readOK2 {
+			return n2, true
+		}
+	}
+	if recErr != nil && !sawTransportOK {
+		return "", false
+	}
+
+	// 回退尝试常见 EF_MSISDN 记录长度
+	for _, length := range []int{28, 34, 30, 26, 24, 32, 14} {
+		n, readOK, exactLen, terminal, recErr = readRecord(1, length)
+		if terminal {
+			return "", true
+		}
+		if exactLen > 0 && exactLen != length {
+			n2, readOK2, _, _, _ := readRecord(1, exactLen)
+			if readOK2 {
+				return n2, true
+			}
+		}
+		if readOK {
+			return n, true
+		}
+		if recErr != nil && !sawTransportOK {
+			return "", false
+		}
+	}
+
+	return "", sawTransportOK
 }
 
 // QueryUSBNetMode 查询 USBNET 模式

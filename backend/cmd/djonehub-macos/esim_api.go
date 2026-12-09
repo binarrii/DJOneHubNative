@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/iniwex5/vohive/internal/esim"
+	"github.com/iniwex5/vohive/internal/modem"
 )
 
 const (
@@ -286,6 +287,30 @@ func normalizeSIMIdentifier(value string) string {
 	return strings.TrimRight(value, "Ff")
 }
 
+func evaluateActiveESIMHealth(active *esim.ProfileItem, status modem.DeviceStatus) (ok bool, state string, message string, registered bool, profileMatchesModule bool) {
+	registered = status.RegStatus == 1 || status.RegStatus == 5
+	profileMatchesModule = active != nil && normalizeSIMIdentifier(active.ICCID) == normalizeSIMIdentifier(status.ICCID)
+	ok = status.SimInserted && registered && profileMatchesModule
+	if !profileMatchesModule && strings.TrimSpace(status.ICCID) != "" {
+		state = "profile_mismatch"
+		message = "当前启用的 Profile 与模块识别的 ICCID 不一致，请刷新或重启模块确认"
+		return
+	}
+	if status.SimInserted && registered {
+		state = "ready"
+		return
+	}
+	state = "not_registered"
+	if !status.SimInserted {
+		message = "模块暂未检测到 SIM 卡，可能仍在重连或初始化"
+	} else if regText := strings.TrimSpace(status.RegStatusText); regText != "" {
+		message = fmt.Sprintf("Profile 已启用，蜂窝网络尚未注册（%s）", regText)
+	} else {
+		message = "Profile 已启用，蜂窝网络尚未注册"
+	}
+	return
+}
+
 func (a *app) monitorESIMSwitch(operationID, targetICCID, initialWarning string, initialDelay time.Duration) {
 	if a == nil {
 		return
@@ -318,6 +343,7 @@ func (a *app) monitorESIMSwitch(operationID, targetICCID, initialWarning string,
 							WarningCode: "switch_reboot_unconfirmed",
 						}
 					}
+					a.invalidateSIMMSISDNCache()
 					a.finishESIMOperation(operationID, "Profile 已切换，模块已重新识别", result, 0)
 					return
 				}

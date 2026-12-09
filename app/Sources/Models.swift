@@ -58,6 +58,8 @@ struct DeviceStatus: Decodable {
     let firmware: String?
     let iccid: String?
     let imsi: String?
+    let msisdn: String?
+    let msisdnSource: String?
     let operatorName: String?
     let simInserted: Bool?
     let signalDbm: Int?
@@ -81,7 +83,8 @@ struct DeviceStatus: Decodable {
     let usbDevice: USBDeviceStatus?
 
     enum CodingKeys: String, CodingKey {
-        case imei, firmware, iccid, imsi
+        case imei, firmware, iccid, imsi, msisdn
+        case msisdnSource = "msisdn_source"
         case operatorName = "operator"
         case simInserted = "sim_inserted"
         case signalDbm = "signal_dbm"

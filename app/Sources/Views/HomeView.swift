@@ -9,6 +9,7 @@ struct HomeView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var showingRebootConfirm = false
+    @State private var editingPhoneTarget: PhoneNumberEditTarget?
     @State private var copiedValue: String?
     @State private var draggedService: Int?
     @State private var showNotifyDeniedAlert = false
@@ -127,6 +128,11 @@ struct HomeView: View {
         } message: {
             Text("模块重启会导致网络临时中断，正在进行的下载或写入操作会被打断。")
         }
+        .sheet(item: $editingPhoneTarget) { target in
+            PhoneNumberNoteSheet(iccid: target.iccid) {
+                store.refresh()
+            }
+        }
     }
 
     // MARK: - 顶部概览条
@@ -239,6 +245,7 @@ struct HomeView: View {
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 16), GridItem(.flexible(), spacing: 16)], spacing: 6) {
                 row("IMEI", status?.imei ?? "-")
                 row("固件", status?.firmware ?? "-")
+                phoneNumberRow
                 row("ICCID", status?.iccid ?? "-")
                 row("IMSI", status?.imsi ?? "-")
                 row("AT 端口", health?.port ?? "-")
@@ -249,6 +256,99 @@ struct HomeView: View {
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+    }
+
+    private var phoneNumberRow: some View {
+        let iccid = status?.iccid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let msisdn = status?.msisdn?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let simInserted = status?.simInserted == true
+        let source = status?.msisdnSource
+
+        return HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text("本机号码")
+                .foregroundStyle(.secondary)
+                .frame(width: 60, alignment: .leading)
+
+            if !simInserted {
+                Text("-")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else if !msisdn.isEmpty {
+                HStack(alignment: .center, spacing: 6) {
+                    Button {
+                        copyValue(msisdn)
+                    } label: {
+                        Text(copiedValue == msisdn ? "已复制 ✓" : msisdn)
+                            .foregroundStyle(copiedValue == msisdn ? Color.green : Color.primary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("点击复制本机号码")
+                    .accessibilityLabel("本机号码 \(msisdn)")
+                    .accessibilityHint("点击复制本机号码")
+
+                    if let badge = msisdnSourceBadge(source) {
+                        Text(badge.title)
+                            .font(.caption2)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Capsule().fill(badge.background))
+                            .foregroundStyle(badge.foreground)
+                            .fixedSize()
+                            .help(badge.help)
+                    }
+
+                    Spacer(minLength: 0)
+
+                    if source != "sim", !iccid.isEmpty {
+                        Button {
+                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid)
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("修改备注号码")
+                        .accessibilityLabel("修改本机号码备注")
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text("未写入")
+                        .foregroundStyle(.secondary)
+                    if !iccid.isEmpty {
+                        Button("补录") {
+                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid)
+                        }
+                        .buttonStyle(.plain)
+                        .font(.caption)
+                        .foregroundStyle(Color.accentColor)
+                        .help("卡内未烧录本机号码，点击按 ICCID 添加备注号码")
+                        .accessibilityLabel("补录本机号码")
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .font(.callout)
+    }
+
+    private func msisdnSourceBadge(_ source: String?) -> (title: String, foreground: Color, background: Color, help: String)? {
+        switch source {
+        case "sim":
+            return ("卡内", .secondary, Color.secondary.opacity(0.14), "读取自当前 SIM 卡内置记录")
+        case "local_note":
+            return ("备注", Color.accentColor, Color.accentColor.opacity(0.14), "来自本机保存的 ICCID 号码备注")
+        case "module_note":
+            return ("模块备注", Color.accentColor, Color.accentColor.opacity(0.14), "来自模块资料库保存的 ICCID 号码备注")
+        default:
+            return nil
+        }
     }
 
     // MARK: - 实时流量
@@ -574,7 +674,7 @@ struct HomeView: View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(key)
                 .foregroundStyle(.secondary)
-                .frame(width: 56, alignment: .leading)
+                .frame(width: 60, alignment: .leading)
             Button {
                 copyValue(value)
             } label: {
@@ -795,5 +895,294 @@ struct WaterfallLayout: Layout {
 
     private func columnCount(for width: CGFloat) -> Int {
         max(1, Int((width + spacing) / (minColumnWidth + spacing)))
+    }
+}
+
+private struct PhoneNumberEditTarget: Identifiable {
+    let iccid: String
+    var id: String { iccid }
+}
+
+/// 首页极简本机号码备注编辑弹窗：聚焦号码输入与模块资料库同步，自动保留该 ICCID 既有的名称与标签。
+private struct PhoneNumberNoteSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let iccid: String
+    let onSaved: () -> Void
+
+    @State private var phone = ""
+    @State private var existingLabel = ""
+    @State private var existingTags = ""
+    @State private var matchedICCIDKey: String?
+    @State private var saveToModule = false
+    @State private var moduleStatus: String?
+    @State private var moduleUnavailableReason: String?
+    @State private var isLoading = true
+    @State private var isSaving = false
+    @State private var statusMessage: String?
+    @State private var statusIsError = false
+
+    private var trimmedPhone: String {
+        phone.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var validationError: String? {
+        if trimmedPhone.count > 80 {
+            return "本地备注号码最多 80 个字符。"
+        }
+        if saveToModule && trimmedPhone.count > 40 {
+            return "模块资料库号码最多 40 个字符。"
+        }
+        return nil
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("本机号码备注")
+                .font(.headline)
+
+            Text("SIM 卡未内置号码时，按 ICCID（…\(String(iccid.suffix(6)))）保存备注号码，不会改写 SIM 卡本身。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if isLoading {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在读取已有资料…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 6)
+            } else {
+                VStack(alignment: .leading, spacing: 10) {
+                    TextField("如 +86138XXXXXXXX", text: $phone)
+                        .textFieldStyle(.roundedBorder)
+                        .disabled(isSaving)
+                        .onSubmit {
+                            if !isSaving && validationError == nil {
+                                save()
+                            }
+                        }
+
+                    Toggle("同时保存到模块资料库", isOn: $saveToModule)
+                        .disabled(moduleStatus == nil || isSaving)
+
+                    if let moduleStatus {
+                        Text("模块资料库容量：\(moduleStatus)（号码最多 40 个字符）。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text(moduleUnavailableReason.map { "模块资料库当前不可用：\($0)" } ?? "模块资料库当前不可用，本次仅保存到本机。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if !existingLabel.isEmpty || !existingTags.isEmpty {
+                        Text("保存时将保留该卡片已有的名称与标签资料。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            if let validationError {
+                Label(validationError, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+
+            if let statusMessage {
+                Text(statusMessage)
+                    .font(.callout)
+                    .foregroundStyle(statusIsError ? .red : .orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            HStack {
+                Button("清空") {
+                    phone = ""
+                }
+                .disabled(isLoading || isSaving || phone.isEmpty)
+
+                Spacer()
+
+                Button("取消") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .disabled(isSaving)
+
+                Button {
+                    save()
+                } label: {
+                    if isSaving {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("保存")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(isLoading || isSaving || validationError != nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
+        .interactiveDismissDisabled(isSaving)
+        .onAppear {
+            loadExistingNote()
+        }
+    }
+
+    private func loadExistingNote() {
+        isLoading = true
+        statusMessage = nil
+        Task {
+            async let localResult = fetchNotes()
+            async let moduleResult = fetchModuleNotes()
+            let (localResp, moduleResp) = await (localResult, moduleResult)
+
+            await MainActor.run {
+                let localMatch = matchNote(in: localResp.value?.notes, iccid: iccid)
+                let moduleMatch = matchModuleNote(in: moduleResp.value?.notes, iccid: iccid)
+
+                matchedICCIDKey = localMatch?.key ?? moduleMatch?.key ?? iccid
+                phone = localMatch?.note.phone ?? moduleMatch?.note.phone ?? ""
+                existingLabel = localMatch?.note.label ?? moduleMatch?.note.label ?? ""
+                existingTags = localMatch?.note.tags ?? moduleMatch?.note.tags ?? ""
+
+                if let mod = moduleResp.value {
+                    moduleStatus = "\(mod.used ?? 0)/\(mod.total ?? 0)"
+                    moduleUnavailableReason = nil
+                    saveToModule = true
+                } else {
+                    moduleStatus = nil
+                    moduleUnavailableReason = moduleResp.error
+                    saveToModule = false
+                }
+                isLoading = false
+            }
+        }
+    }
+
+    private func fetchNotes() async -> (value: NotesResponse?, error: String?) {
+        do {
+            let value: NotesResponse = try await APIClient().get("api/esim/notes")
+            return (value, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    private func fetchModuleNotes() async -> (value: ModuleNotesResponse?, error: String?) {
+        do {
+            let value: ModuleNotesResponse = try await APIClient().get("api/esim/module-notes")
+            return (value, nil)
+        } catch {
+            return (nil, error.localizedDescription)
+        }
+    }
+
+    private func normalizeICCID(_ value: String) -> String {
+        var trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        while trimmed.last == "F" || trimmed.last == "f" {
+            trimmed.removeLast()
+        }
+        return trimmed
+    }
+
+    private func matchNote(in map: [String: ProfileNote]?, iccid: String) -> (key: String, note: ProfileNote)? {
+        guard let map else { return nil }
+        if let exact = map[iccid] {
+            return (iccid, exact)
+        }
+        let target = normalizeICCID(iccid)
+        guard !target.isEmpty else { return nil }
+        for (key, note) in map where normalizeICCID(key) == target {
+            return (key, note)
+        }
+        return nil
+    }
+
+    private func matchModuleNote(in map: [String: ModuleProfileNote]?, iccid: String) -> (key: String, note: ModuleProfileNote)? {
+        guard let map else { return nil }
+        if let exact = map[iccid] {
+            return (iccid, exact)
+        }
+        let target = normalizeICCID(iccid)
+        guard !target.isEmpty else { return nil }
+        for (key, note) in map where normalizeICCID(key) == target {
+            return (key, note)
+        }
+        return nil
+    }
+
+    private func save() {
+        isSaving = true
+        statusMessage = nil
+        let targetICCID = matchedICCIDKey ?? iccid
+        let newPhone = trimmedPhone
+        let labelToKeep = existingLabel
+        let tagsToKeep = existingTags
+        let shouldSaveToModule = saveToModule
+
+        Task {
+            let client = APIClient()
+            var localError: String?
+            var moduleError: String?
+            var localSaved = false
+            var moduleSaved = false
+
+            do {
+                let _: MessageResponse = try await client.send(
+                    "api/esim/notes", method: "PUT",
+                    body: SaveNoteRequest(
+                        iccid: targetICCID,
+                        label: labelToKeep,
+                        phone: newPhone,
+                        tags: tagsToKeep))
+                localSaved = true
+            } catch {
+                localError = error.localizedDescription
+            }
+
+            if shouldSaveToModule {
+                do {
+                    let _: MessageResponse = try await client.send(
+                        "api/esim/module-notes", method: "PUT",
+                        body: SaveModuleNoteRequest(
+                            iccid: targetICCID,
+                            label: labelToKeep,
+                            phone: newPhone,
+                            tags: tagsToKeep))
+                    moduleSaved = true
+                } catch {
+                    moduleError = error.localizedDescription
+                }
+            }
+
+            await MainActor.run {
+                isSaving = false
+                if localSaved && (!shouldSaveToModule || moduleSaved) {
+                    onSaved()
+                    dismiss()
+                    return
+                }
+                if localSaved {
+                    statusMessage = "本地备注已保存；模块写入失败：\(moduleError ?? "未知错误")"
+                    statusIsError = false
+                    onSaved()
+                } else if moduleSaved {
+                    statusMessage = "模块资料已保存；本地保存失败：\(localError ?? "未知错误")"
+                    statusIsError = false
+                    onSaved()
+                } else {
+                    let failures = [localError.map { "本地：\($0)" }, moduleError.map { "模块：\($0)" }]
+                        .compactMap { $0 }
+                        .joined(separator: "；")
+                    statusMessage = failures.isEmpty ? "保存失败" : failures
+                    statusIsError = true
+                }
+            }
+        }
     }
 }

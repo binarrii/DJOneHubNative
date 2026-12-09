@@ -42,6 +42,7 @@ final class ESIMStore: ObservableObject {
     @Published private(set) var overview: ESIMOverview?
     @Published private(set) var health: ESIMHealth?
     @Published private(set) var healthError: String?
+    @Published private(set) var isCheckingHealth = false
     @Published private(set) var notes: [String: ProfileNote] = [:]
     @Published private(set) var notesError: String?
     @Published private(set) var moduleNotes: ModuleNotesResponse?
@@ -96,6 +97,7 @@ final class ESIMStore: ObservableObject {
             defer {
                 if generation == self.loadGeneration {
                     self.isRefreshing = false
+                    self.isCheckingHealth = false
                     self.loadTask = nil
                 }
             }
@@ -109,6 +111,17 @@ final class ESIMStore: ObservableObject {
                 if fetched.operation?.isActive == true {
                     trackOperation(fetched.operation!)
                 }
+                if fetched.cardType == "physical_sim" {
+                    health = nil
+                    healthError = nil
+                    notes = [:]
+                    notesError = nil
+                    moduleNotes = nil
+                    moduleNotesError = nil
+                    isCheckingHealth = false
+                    return
+                }
+                isCheckingHealth = true
                 await loadSecondaryData(generation: generation)
             } catch {
                 guard !Task.isCancelled, generation == loadGeneration else { return }
@@ -245,6 +258,7 @@ final class ESIMStore: ObservableObject {
         moduleNotesError = moduleResponse.error
         health = healthResponse.value
         healthError = healthResponse.error
+        isCheckingHealth = false
         if let healthOperation = healthResponse.value?.operation, healthOperation.isActive {
             trackOperation(healthOperation)
         }

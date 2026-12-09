@@ -160,6 +160,9 @@ type app struct {
 
 	moduleNotesMu sync.Mutex
 
+	msisdnMu    sync.Mutex
+	msisdnCache simMSISDNCache
+
 	trafficMu        sync.Mutex
 	trafficBaselines map[string]networkByteCounters
 
@@ -986,6 +989,7 @@ func (a *app) markUSBATDetached(reason string) {
 		old.Close()
 	}
 	a.resetModuleVoiceState()
+	a.invalidateAllMSISDNCache()
 	if manager, _ := a.currentESIMManager(); manager != nil {
 		manager.NotifyModemReset()
 	}
@@ -1089,6 +1093,7 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 		if a.currentUSBAT() != nil {
 			status, err := a.usbATStatus()
 			if err == nil {
+				a.enrichStatusMSISDN(&status)
 				writeJSON(w, http.StatusOK, status)
 				return
 			}
@@ -1116,7 +1121,9 @@ func (a *app) status(w http.ResponseWriter, _ *http.Request) {
 		})
 		return
 	}
-	writeJSON(w, http.StatusOK, a.modem.GetFullStatus())
+	st := a.modem.GetFullStatus()
+	a.enrichStatusMSISDN(&st)
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (a *app) currentUSBDevice() *usbDeviceStatus {
@@ -3631,6 +3638,7 @@ func (a *app) listModuleESIMNotes(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("读取模块资料库失败: %v", err))
 		return
 	}
+	a.syncCachedModuleNotes(notes)
 	writeJSON(w, http.StatusOK, map[string]any{"notes": notes, "used": used, "total": total})
 }
 
@@ -3649,6 +3657,7 @@ func (a *app) saveModuleESIMNote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("读取模块资料库失败: %v", err))
 		return
 	}
+	a.syncCachedModuleNotes(notes)
 	current, exists := notes[strings.TrimSpace(body.ICCID)]
 	if strings.TrimSpace(body.Label) == "" && strings.TrimSpace(body.Phone) == "" && strings.TrimSpace(body.Tags) == "" {
 		if !exists {
@@ -3659,6 +3668,7 @@ func (a *app) saveModuleESIMNote(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("删除模块资料失败: %v", err))
 			return
 		}
+		a.updateCachedModuleNotePhone(body.ICCID, "")
 		writeJSON(w, http.StatusOK, map[string]string{"message": "模块资料已删除"})
 		return
 	}
@@ -3685,6 +3695,7 @@ func (a *app) saveModuleESIMNote(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, fmt.Sprintf("写入模块资料失败: %v", err))
 		return
 	}
+	a.updateCachedModuleNotePhone(body.ICCID, body.Phone)
 	writeJSON(w, http.StatusOK, map[string]any{"message": "模块资料已保存", "index": index})
 }
 
@@ -3759,7 +3770,12 @@ func (a *app) esimHealth(w http.ResponseWriter, _ *http.Request) {
 	overview, err := esimManager.GetEsimOverview()
 	if err != nil {
 		if isPhysicalSIMESIMProbeError(err) {
-			writeJSON(w, http.StatusOK, map[string]any{"card_type": esimCardTypePhysicalSIM, "state": "physical_sim", "operation": a.currentESIMOperation()})
+			writeJSON(w, http.StatusOK, map[string]any{
+				"card_type": esimCardTypePhysicalSIM,
+				"state":     "physical_sim",
+				"message":   "当前卡片为实体 SIM，不支持 eSIM Profile 管理",
+				"operation": a.currentESIMOperation(),
+			})
 			return
 		}
 		writeCodedError(w, http.StatusBadGateway, "esim_health_failed", "读取 eSIM 运行状态失败", true)
@@ -3806,16 +3822,9 @@ func (a *app) esimHealth(w http.ResponseWriter, _ *http.Request) {
 		writeCodedError(w, http.StatusBadGateway, "modem_status_failed", "读取模块网络状态失败", true)
 		return
 	}
-	registered := status.RegStatus == 1 || status.RegStatus == 5
-	profileMatchesModule := normalizeSIMIdentifier(active.ICCID) == normalizeSIMIdentifier(status.ICCID)
-	healthState := "not_registered"
-	if !profileMatchesModule && strings.TrimSpace(status.ICCID) != "" {
-		healthState = "profile_mismatch"
-	} else if status.SimInserted && registered {
-		healthState = "ready"
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":                     status.SimInserted && registered && profileMatchesModule,
+	ok, healthState, healthMessage, registered, profileMatchesModule := evaluateActiveESIMHealth(active, status)
+	payload := map[string]any{
+		"ok":                     ok,
 		"card_type":              esimCardTypeEUICC,
 		"state":                  healthState,
 		"active_profile":         active,
@@ -3828,7 +3837,11 @@ func (a *app) esimHealth(w http.ResponseWriter, _ *http.Request) {
 		"signal_dbm":             status.SignalDBM,
 		"network_mode":           status.NetworkMode,
 		"operation":              a.currentESIMOperation(),
-	})
+	}
+	if healthMessage != "" {
+		payload["message"] = healthMessage
+	}
+	writeJSON(w, http.StatusOK, payload)
 }
 
 func (a *app) getESIMOperation(w http.ResponseWriter, _ *http.Request) {
@@ -3882,6 +3895,7 @@ func (a *app) switchESIM(w http.ResponseWriter, r *http.Request) {
 		writeCodedError(w, status, code, message, recoverable)
 		return
 	}
+	a.invalidateSIMMSISDNCache()
 	a.updateESIMOperation(operation.ID, esimOperationStateRun, "module_restart", "Profile 切换已提交，正在重启模块…", 70)
 
 	// Enabling a Profile resets the eUICC, but the DJI modem can keep the

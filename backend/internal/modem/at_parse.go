@@ -437,6 +437,12 @@ func parseCSCA(resp string) string {
 	return strings.TrimSpace(v)
 }
 
+// ParseCNUM 解析 AT+CNUM 响应，提取第一个有效本机号码。
+// 响应格式: +CNUM: "label","+8613800138000",145
+func ParseCNUM(resp string) string {
+	return parseCNUM(resp)
+}
+
 // parseCNUM 解析 AT+CNUM 响应，提取第一个有效本机号码。
 // 响应格式: +CNUM: "label","+8613800138000",145
 func parseCNUM(resp string) string {
@@ -453,6 +459,97 @@ func parseCNUM(resp string) string {
 		}
 	}
 	return ""
+}
+
+// DecodeEFMSISDNRecord 解码 3GPP TS 31.102 §4.2.26 线性定长 EF_MSISDN (0x6F40) 单条记录。
+// 记录结构：[X 字节可选 Alpha Identifier][14 字节尾部]，其中尾部依次为：
+// byte 0: BCD + TON/NPI 长度 (2..11)；byte 1: TON/NPI；byte 2..11: 交换半字节 BCD；
+// byte 12: CCP2；byte 13: EXT1。
+func DecodeEFMSISDNRecord(rec []byte) string {
+	if len(rec) < 14 {
+		return ""
+	}
+	tail := rec[len(rec)-14:]
+	bcdAndTONLen := int(tail[0])
+	if bcdAndTONLen < 2 || bcdAndTONLen > 11 {
+		return ""
+	}
+	tonNpi := tail[1]
+	if tonNpi == 0xFF {
+		return ""
+	}
+	bcd := tail[2 : 2+(bcdAndTONLen-1)]
+	digits := DecodeSwappedBCD(bcd)
+	if digits == "" {
+		return ""
+	}
+	if (tonNpi & 0x70) == 0x10 {
+		digits = "+" + digits
+	}
+	return canonicalPhoneCandidate(digits)
+}
+
+// ParseEFMSISDNRecordMeta 解析 AT+CRSM=192 (GET RESPONSE) 返回的 EF_MSISDN 元数据，
+// 兼容 USIM FCP 模板 (0x62 -> 0x82) 与传统 GSM SIM 15 字节头，返回单条记录长度与记录数。
+func ParseEFMSISDNRecordMeta(data []byte) (recordLen int, numRecords int, ok bool) {
+	// Case A: USIM FCP 模板 (ISO 7816-4 / 3GPP TS 31.102)
+	if len(data) >= 4 && data[0] == 0x62 {
+		idx := 2
+		var totalLen int
+		if data[1] == 0x81 {
+			if len(data) < 3 {
+				return 0, 0, false
+			}
+			totalLen = int(data[2])
+			idx = 3
+		} else {
+			totalLen = int(data[1])
+		}
+		end := idx + totalLen
+		if end > len(data) {
+			end = len(data)
+		}
+		for pos := idx; pos+2 <= end; {
+			tag := data[pos]
+			length := int(data[pos+1])
+			valStart := pos + 2
+			valEnd := valStart + length
+			if valEnd > end {
+				break
+			}
+			if tag == 0x82 && length >= 4 {
+				val := data[valStart:valEnd]
+				// Linear fixed EF: file descriptor byte bits 3..1 == 010 (0x02)
+				if (val[0] & 0x07) == 0x02 {
+					recLen := int(val[2])<<8 | int(val[3])
+					numRec := 1
+					if length >= 5 && int(val[4]) > 0 {
+						numRec = int(val[4])
+					}
+					if recLen >= 14 && recLen <= 255 {
+						return recLen, numRec, true
+					}
+				}
+			}
+			pos = valEnd
+		}
+		return 0, 0, false
+	}
+
+	// Case B: 传统 GSM SIM GET RESPONSE (TS 51.011 §9.2.1)
+	if len(data) >= 15 && data[6] == 0x04 && data[13] == 0x01 {
+		recLen := int(data[14])
+		fileSize := int(data[2])<<8 | int(data[3])
+		if recLen >= 14 {
+			numRec := fileSize / recLen
+			if numRec <= 0 {
+				numRec = 1
+			}
+			return recLen, numRec, true
+		}
+	}
+
+	return 0, 0, false
 }
 
 func canonicalPhoneCandidate(v string) string {

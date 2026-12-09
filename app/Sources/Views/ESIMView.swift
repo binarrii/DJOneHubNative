@@ -108,13 +108,26 @@ struct ESIMView: View {
 
     @ViewBuilder
     private var healthLabelCompact: some View {
-        if store.health?.state == "ready" {
+        if store.isPhysicalSIM
+            || store.health?.cardType == "physical_sim"
+            || store.health?.state == "physical_sim"
+        {
+            EmptyView()
+        } else if case .failed = store.loadPhase, store.overview == nil {
+            EmptyView()
+        } else if store.overview == nil || (store.isCheckingHealth && store.health == nil && store.healthError == nil) {
+            ProgressView()
+                .controlSize(.mini)
+                .frame(width: 20, height: 20)
+                .help(store.overview == nil ? "正在读取 eSIM 卡片信息" : "正在检查 eSIM 状态")
+                .accessibilityLabel(store.overview == nil ? "正在读取 eSIM 卡片信息" : "正在检查 eSIM 状态")
+        } else if store.health?.state == "ready" {
             HoverStatusIndicator(
                 systemImage: "checkmark.circle.fill",
                 color: .green,
                 title: "网络已就绪",
                 message: "当前启用的 Profile 与模块状态一致，蜂窝网络已注册。")
-        } else if let message = store.health?.message, !message.isEmpty {
+        } else if let health = store.health, let message = healthStatusMessage(for: health) {
             HoverStatusIndicator(
                 systemImage: "info.circle.fill",
                 color: .orange,
@@ -126,12 +139,41 @@ struct ESIMView: View {
                 color: .orange,
                 title: "网络状态暂不可用",
                 message: error)
-        } else {
+        } else if store.isCheckingHealth {
             ProgressView()
                 .controlSize(.mini)
                 .frame(width: 20, height: 20)
-                .help(store.overview == nil ? "正在读取 eSIM 卡片信息" : "正在检查 eSIM 状态")
-                .accessibilityLabel(store.overview == nil ? "正在读取 eSIM 卡片信息" : "正在检查 eSIM 状态")
+                .help("正在检查 eSIM 状态")
+                .accessibilityLabel("正在检查 eSIM 状态")
+        } else {
+            EmptyView()
+        }
+    }
+
+    private func healthStatusMessage(for health: ESIMHealth) -> String? {
+        if let message = health.message?.trimmingCharacters(in: .whitespacesAndNewlines), !message.isEmpty {
+            return message
+        }
+        return fallbackHealthMessage(for: health)
+    }
+
+    private func fallbackHealthMessage(for health: ESIMHealth) -> String? {
+        guard let state = health.state?.trimmingCharacters(in: .whitespacesAndNewlines), !state.isEmpty else {
+            return nil
+        }
+        switch state {
+        case "ready", "physical_sim":
+            return nil
+        case "profile_mismatch":
+            return "当前启用的 Profile 与模块识别的 ICCID 不一致，请刷新或重启模块确认。"
+        case "not_registered":
+            return "Profile 已启用，蜂窝网络尚未注册。"
+        case "no_active_profile":
+            return "eSIM 卡片已识别，但没有已启用的 Profile。"
+        case "profile_read_error":
+            return "eSIM 卡片已识别，但 Profile 状态读取失败。"
+        default:
+            return "当前 eSIM 状态：\(state)"
         }
     }
 

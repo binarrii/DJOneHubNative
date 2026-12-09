@@ -8,8 +8,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/damonto/euicc-go/driver"
 	"github.com/iniwex5/vohive/internal/esim"
+	"github.com/iniwex5/vohive/internal/modem"
 )
 
 func TestESIMOperationLifecycle(t *testing.T) {
@@ -145,4 +148,86 @@ func TestSaveESIMNoteCountsUnicodeCharacters(t *testing.T) {
 	if recorder := save(strings.Repeat("卡", 81)); recorder.Code != http.StatusBadRequest {
 		t.Fatalf("81 Unicode characters status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
+}
+
+func TestESIMHealthPhysicalSIMIncludesMessage(t *testing.T) {
+	mgr, err := esim.NewManager(esim.ManagerOptions{
+		Transport: "custom",
+		SmartCardChannelFactory: func() (driver.SmartCardChannel, error) {
+			return newUSBATESIMChannel(func(string, time.Duration) (string, error) {
+				return "", errors.New("AT+CCHO ERROR")
+			}), nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewManager failed: %v", err)
+	}
+
+	a := &app{}
+	a.installESIMManager(mgr, false)
+
+	recorder := httptest.NewRecorder()
+	a.esimHealth(recorder, httptest.NewRequest(http.MethodGet, "/api/esim/health", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+	}
+	var payload struct {
+		CardType string `json:"card_type"`
+		State    string `json:"state"`
+		Message  string `json:"message"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("unmarshal response failed: %v", err)
+	}
+	if payload.CardType != esimCardTypePhysicalSIM || payload.State != "physical_sim" || strings.TrimSpace(payload.Message) == "" {
+		t.Fatalf("unexpected physical_sim health payload: %+v", payload)
+	}
+}
+
+func TestEvaluateActiveESIMHealth(t *testing.T) {
+	active := &esim.ProfileItem{ICCID: "8986012345678901234F"}
+
+	t.Run("ready", func(t *testing.T) {
+		ok, state, message, registered, matches := evaluateActiveESIMHealth(active, modem.DeviceStatus{
+			SimInserted: true,
+			RegStatus:   1,
+			ICCID:       "8986012345678901234",
+		})
+		if !ok || state != "ready" || message != "" || !registered || !matches {
+			t.Fatalf("got ok=%v state=%q message=%q registered=%v matches=%v", ok, state, message, registered, matches)
+		}
+	})
+
+	t.Run("profile_mismatch", func(t *testing.T) {
+		ok, state, message, registered, matches := evaluateActiveESIMHealth(active, modem.DeviceStatus{
+			SimInserted: true,
+			RegStatus:   1,
+			ICCID:       "8986999999999999999",
+		})
+		if ok || state != "profile_mismatch" || strings.TrimSpace(message) == "" || !registered || matches {
+			t.Fatalf("got ok=%v state=%q message=%q registered=%v matches=%v", ok, state, message, registered, matches)
+		}
+	})
+
+	t.Run("not_registered_without_sim", func(t *testing.T) {
+		ok, state, message, registered, _ := evaluateActiveESIMHealth(active, modem.DeviceStatus{
+			SimInserted: false,
+			RegStatus:   0,
+		})
+		if ok || state != "not_registered" || strings.TrimSpace(message) == "" || registered {
+			t.Fatalf("got ok=%v state=%q message=%q registered=%v", ok, state, message, registered)
+		}
+	})
+
+	t.Run("not_registered_with_reg_status_text", func(t *testing.T) {
+		ok, state, message, registered, matches := evaluateActiveESIMHealth(active, modem.DeviceStatus{
+			SimInserted:   true,
+			RegStatus:     2,
+			RegStatusText: "正在搜网",
+			ICCID:         "8986012345678901234",
+		})
+		if ok || state != "not_registered" || !strings.Contains(message, "正在搜网") || registered || !matches {
+			t.Fatalf("got ok=%v state=%q message=%q registered=%v matches=%v", ok, state, message, registered, matches)
+		}
+	})
 }
