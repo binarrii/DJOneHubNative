@@ -8,105 +8,127 @@ struct AboutView: View {
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        Form {
-            Section {
-                HStack(spacing: 14) {
-                    Image("AppIconPreview")
-                        .resizable()
-                        .frame(width: 56, height: 56)
-                        .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "DJOneHub")
-                            .font(.headline)
-                        Text("版本 \(updateChecker.currentVersion)（构建 \(updateChecker.buildNumber)）")
-                            .font(.callout).foregroundStyle(.secondary)
-                        Text("构建于 \(buildDateText)")
-                            .font(.caption).foregroundStyle(.tertiary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                GroupedFormSection {
+                    GroupedFormRow {
+                        HStack(spacing: 14) {
+                            Image("AppIconPreview")
+                                .resizable()
+                                .frame(width: 56, height: 56)
+                                .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "DJOneHub")
+                                    .font(.headline)
+                                Text("版本 \(updateChecker.currentVersion)（构建 \(updateChecker.buildNumber)）")
+                                    .font(.callout).foregroundStyle(.secondary)
+                                Text("构建于 \(buildDateText)")
+                                    .font(.caption).foregroundStyle(.tertiary)
+                            }
+                            Spacer()
+                            Button {
+                                if let url = URL(string: "https://github.com/\(updateChecker.repo)") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            } label: {
+                                Awesome.Brand.github.image
+                                    .size(26)
+                                    .foregroundColor(colorScheme == .dark ? .white : .black)
+                                    .help("项目主页")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.vertical, 2)
                     }
-                    Spacer()
+                }
+
+                GroupedFormSection("更新检查") {
+                    GroupedLabeledRow("更新渠道") {
+                        Picker("更新渠道", selection: $updateChecker.channel) {
+                            ForEach(UpdateChecker.Channel.allCases) { ch in
+                                Text(ch.rawValue).tag(ch)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .fixedSize()
+                        .accessibilityLabel("更新渠道")
+                        .onChange(of: updateChecker.channel) { _ in
+                            Task { await updateChecker.check() }
+                        }
+                    }
+
+                    GroupedFormDivider()
+                    GroupedLabeledRow("当前版本", value: updateChecker.currentVersion)
+
+                    GroupedFormDivider()
                     Button {
-                        if let url = URL(string: "https://github.com/cr-zhichen/DJOneHubNative") {
-                            NSWorkspace.shared.open(url)
+                        if updateChecker.hasNewerVersion {
+                            updateChecker.unskipAndPrompt()
+                        } else {
+                            Task { await updateChecker.check(prompt: true) }
                         }
                     } label: {
-                        Awesome.Brand.github.image
-                            .size(26)
-                            .foregroundColor(colorScheme == .dark ? .white : .black)
-                            .help("项目主页")
+                        GroupedLabeledRow("最新版本") {
+                            if updateChecker.checking {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                HStack(spacing: 4) {
+                                    Text(updateChecker.latestVersionString)
+                                        .font(.callout.monospacedDigit())
+                                    if updateChecker.hasNewerVersion {
+                                        Image(systemName: "arrow.up.right")
+                                            .font(.caption)
+                                    }
+                                }
+                                .foregroundStyle(updateChecker.hasNewerVersion ? Color.accentColor : Color.primary)
+                            }
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                }
-                .padding(.vertical, 2)
-            }
+                    .disabled(updateChecker.checking)
+                    .help(updateChecker.hasNewerVersion ? "点击查看更新" : "点击检查更新")
 
-            Section("更新检查") {
-                Picker("更新渠道", selection: $updateChecker.channel) {
-                    ForEach(UpdateChecker.Channel.allCases) { ch in
-                        Text(ch.rawValue).tag(ch)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .onChange(of: updateChecker.channel) { _ in
-                    Task { await updateChecker.check() }
-                }
-                LabeledContent("当前版本", value: updateChecker.currentVersion)
-                Button {
-                    if updateChecker.hasNewerVersion {
-                        updateChecker.unskipAndPrompt()
-                    } else {
-                        Task { await updateChecker.check(prompt: true) }
-                    }
-                } label: {
-                    LabeledContent("最新版本") {
-                        if updateChecker.checking {
-                            ProgressView().controlSize(.small)
-                        } else {
-                            HStack(spacing: 4) {
-                                Text(updateChecker.latestVersionString)
-                                    .font(.callout.monospacedDigit())
-                                if updateChecker.hasNewerVersion {
-                                    Image(systemName: "arrow.up.right")
-                                        .font(.caption)
-                                }
-                            }
-                            .foregroundStyle(updateChecker.hasNewerVersion ? Color.accentColor : Color.primary)
+                    GroupedFormDivider()
+                    GroupedLabeledRow("上次检查", value: updateChecker.lastCheckDate?.formatted(date: .abbreviated, time: .shortened) ?? "从未")
+
+                    if let error = updateChecker.lastError {
+                        GroupedFormDivider()
+                        GroupedFormRow {
+                            Text(error)
+                                .font(.callout)
+                                .foregroundStyle(.red)
+                                .lineLimit(1)
                         }
                     }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(updateChecker.checking)
-                .help(updateChecker.hasNewerVersion ? "点击查看更新" : "点击检查更新")
-                LabeledContent("上次检查", value: updateChecker.lastCheckDate?.formatted(date: .abbreviated, time: .shortened) ?? "从未")
-                statusRow
-                Toggle("启动时自动检查更新", isOn: $updateChecker.autoCheck)
-            }
 
-            Section("许可证") {
-                Text("PolyForm Noncommercial License 1.0.0（仅限非商业用途）")
-                    .font(.callout)
-                HStack(spacing: 14) {
-                    licenseLink("LICENSE", path: "LICENSE")
-                    licenseLink("第三方声明", path: "THIRD_PARTY_NOTICES.md")
-                    licenseLink("上游项目", path: "https://github.com/ZenGeekLabs/DJOneHub")
+                    GroupedFormDivider()
+                    GroupedToggleRow(title: "启动时自动检查更新", isOn: $updateChecker.autoCheck)
+                }
+
+                GroupedFormSection("许可证") {
+                    GroupedFormRow {
+                        Text("PolyForm Noncommercial License 1.0.0（仅限非商业用途）")
+                            .font(.callout)
+                    }
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        HStack(spacing: 14) {
+                            licenseLink("LICENSE", path: "LICENSE")
+                            licenseLink("第三方声明", path: "THIRD_PARTY_NOTICES.md")
+                            licenseLink("上游项目", path: "https://github.com/ZenGeekLabs/DJOneHub")
+                        }
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            .frame(maxWidth: 520)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .formStyle(.grouped)
-        .frame(maxWidth: 520)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollIndicators(.visible)
         .navigationTitle("关于与更新")
-    }
-
-    // MARK: - 更新状态
-
-    @ViewBuilder
-    private var statusRow: some View {
-        if let error = updateChecker.lastError {
-            Text(error)
-                .foregroundStyle(.red)
-                .lineLimit(1)
-        }
     }
 
     private func licenseLink(_ title: String, path: String) -> some View {
@@ -114,7 +136,7 @@ struct AboutView: View {
             if path.hasPrefix("http") {
                 if let url = URL(string: path) { NSWorkspace.shared.open(url) }
             } else {
-                let url = URL(string: "https://github.com/cr-zhichen/DJOneHubNative/blob/main/\(path)")!
+                let url = URL(string: "https://github.com/\(updateChecker.repo)/blob/main/\(path)")!
                 NSWorkspace.shared.open(url)
             }
         }

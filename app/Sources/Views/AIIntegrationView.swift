@@ -7,164 +7,211 @@ struct AIIntegrationView: View {
     @State private var confirmation: AIIntegrationConfirmation?
 
     var body: some View {
-        Form {
-            Section {
-                Text("为本机 AI 提供稳定、可审计的 JSON 命令接口。CLI 只访问你在此页授权的能力，软件内置 Skill 负责告诉 AI 如何安全调用。")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            Section("命令行工具") {
-                LabeledContent("安装状态") {
-                    Label(installationTitle, systemImage: installationIcon)
-                        .foregroundStyle(installationColor)
-                }
-
-                LabeledContent("App 内置 CLI") {
-                    Text(manager.bundledCLIVersionText)
-                        .font(.callout.monospacedDigit())
-                        .textSelection(.enabled)
-                }
-
-                LabeledContent("已安装 CLI") {
-                    Text(installedVersionText)
-                        .font(.callout.monospacedDigit())
-                        .foregroundStyle(manager.installedCLIVersion == nil ? Color.secondary : Color.primary)
-                        .textSelection(.enabled)
-                }
-
-                LabeledContent("安装位置") {
-                    Text("/usr/local/bin/djonehub")
-                        .font(.callout.monospaced())
-                        .textSelection(.enabled)
-                }
-
-                Text("安装或卸载 CLI 时，需要管理员授权。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                Text(installationDetail)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                HStack(spacing: 8) {
-                    if canInstall {
-                        Button(installButtonTitle) {
-                            manager.installCLI()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(manager.isWorking)
-                    }
-
-                    if canUninstall {
-                        Button("卸载 CLI", role: .destructive) {
-                            manager.uninstallCLI()
-                        }
-                        .disabled(manager.isWorking)
-                    }
-
-                    if manager.isWorking {
-                        ProgressView()
-                            .controlSize(.small)
-                            .accessibilityLabel("正在更新 CLI")
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                GroupedFormSection {
+                    GroupedFormRow {
+                        Text("为本机 AI 提供稳定、可审计的 JSON 命令接口。CLI 只访问你在此页授权的能力，软件内置 Skill 负责告诉 AI 如何安全调用。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
-            }
 
-            Section("AI 访问") {
-                Toggle("允许本机 AI 通过 CLI 访问", isOn: accessBinding)
-
-                Text(manager.accessEnabled
-                     ? "访问令牌只保存在当前用户的应用数据目录；关闭开关会立即轮换并撤销旧令牌。"
-                     : "CLI 可以保持安装，但后端会拒绝所有 AI 请求。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
-                HStack(spacing: 8) {
-                    Text("权限预设")
-                    Spacer()
-                    Button {
-                        manager.applyPreset(.readOnly)
-                    } label: {
-                        presetLabel("只读", selected: manager.preset == .readOnly)
+                GroupedFormSection("命令行工具") {
+                    GroupedLabeledRow("安装状态") {
+                        Label(installationTitle, systemImage: installationIcon)
+                            .foregroundStyle(installationColor)
                     }
-                    .buttonStyle(.bordered)
-                    Button {
-                        if manager.accessEnabled {
-                            confirmation = .communicationPreset
-                        } else {
-                            manager.applyPreset(.communication)
-                        }
-                    } label: {
-                        presetLabel("通信助手", selected: manager.preset == .communication)
+
+                    GroupedFormDivider()
+                    GroupedLabeledRow("App 内置 CLI") {
+                        Text(manager.bundledCLIVersionText)
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
-                    .buttonStyle(.bordered)
-                    if manager.preset == .custom {
-                        Text("自定义")
+
+                    GroupedFormDivider()
+                    GroupedLabeledRow("已安装 CLI") {
+                        Text(installedVersionText)
+                            .font(.callout.monospacedDigit())
+                            .foregroundStyle(manager.installedCLIVersion == nil ? Color.secondary : Color.primary)
+                            .textSelection(.enabled)
+                    }
+
+                    GroupedFormDivider()
+                    GroupedLabeledRow("安装位置") {
+                        Text("/usr/local/bin/djonehub")
+                            .font(.callout.monospaced())
+                            .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
+                    }
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Text("安装或卸载 CLI 时，需要管理员授权。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                }
 
-                ForEach(CLIPermission.all) { permission in
-                    permissionRow(permission)
-                }
-            }
-
-            Section("软件内置 Skill") {
-                Label("Skill 已内置，无需额外下载", systemImage: "shippingbox.fill")
-                    .font(.callout)
-
-                Text("把下面的提示词交给当前 Agent。CLI 会提供 Skill 的完整内容，由 Agent 根据自身能力选择安装或直接使用。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Text(manager.copyablePrompt)
-                    .font(.system(.caption, design: .monospaced))
-                    .textSelection(.enabled)
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color(nsColor: .textBackgroundColor))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
-                    }
-
-                Button {
-                    manager.copyPrompt()
-                } label: {
-                    Label("复制给 Agent", systemImage: "doc.on.doc")
-                }
-            }
-
-            if let message = manager.operationMessage {
-                Section {
-                    Label(message, systemImage: "checkmark.circle.fill")
-                        .font(.callout)
-                        .foregroundStyle(.green)
-                }
-            }
-
-            if let error = manager.errorMessage {
-                Section {
-                    Label {
-                        Text(error)
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Text(installationDetail)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
-                    } icon: {
-                        Image(systemName: "exclamationmark.triangle.fill")
                     }
-                    .font(.callout)
-                    .foregroundStyle(.red)
+
+                    if canInstall || canUninstall || manager.isWorking {
+                        GroupedFormDivider()
+                        GroupedFormRow {
+                            HStack(spacing: 8) {
+                                if canInstall {
+                                    Button(installButtonTitle) {
+                                        manager.installCLI()
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(manager.isWorking)
+                                }
+
+                                if canUninstall {
+                                    Button("卸载 CLI", role: .destructive) {
+                                        manager.uninstallCLI()
+                                    }
+                                    .disabled(manager.isWorking)
+                                }
+
+                                if manager.isWorking {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .accessibilityLabel("正在更新 CLI")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                GroupedFormSection("AI 访问") {
+                    GroupedToggleRow(title: "允许本机 AI 通过 CLI 访问", isOn: accessBinding)
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Text(manager.accessEnabled
+                             ? "访问令牌只保存在当前用户的应用数据目录；关闭开关会立即轮换并撤销旧令牌。"
+                             : "CLI 可以保持安装，但后端会拒绝所有 AI 请求。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        HStack(spacing: 8) {
+                            Text("权限预设")
+                            Spacer()
+                            Button {
+                                manager.applyPreset(.readOnly)
+                            } label: {
+                                presetLabel("只读", selected: manager.preset == .readOnly)
+                            }
+                            .buttonStyle(.bordered)
+                            Button {
+                                if manager.accessEnabled {
+                                    confirmation = .communicationPreset
+                                } else {
+                                    manager.applyPreset(.communication)
+                                }
+                            } label: {
+                                presetLabel("通信助手", selected: manager.preset == .communication)
+                            }
+                            .buttonStyle(.bordered)
+                            if manager.preset == .custom {
+                                Text("自定义")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+
+                    ForEach(CLIPermission.all) { permission in
+                        GroupedFormDivider()
+                        GroupedFormRow {
+                            permissionRow(permission)
+                        }
+                    }
+                }
+
+                GroupedFormSection("软件内置 Skill") {
+                    GroupedFormRow {
+                        Label("Skill 已内置，无需额外下载", systemImage: "shippingbox.fill")
+                            .font(.callout)
+                    }
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Text("把下面的提示词交给当前 Agent。CLI 会提供 Skill 的完整内容，由 Agent 根据自身能力选择安装或直接使用。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Text(manager.copyablePrompt)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .padding(10)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(nsColor: .textBackgroundColor))
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1)
+                            }
+                    }
+
+                    GroupedFormDivider()
+                    GroupedFormRow {
+                        Button {
+                            manager.copyPrompt()
+                        } label: {
+                            Label("复制给 Agent", systemImage: "doc.on.doc")
+                        }
+                    }
+                }
+
+                if let message = manager.operationMessage {
+                    GroupedFormSection {
+                        GroupedFormRow {
+                            Label(message, systemImage: "checkmark.circle.fill")
+                                .font(.callout)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                }
+
+                if let error = manager.errorMessage {
+                    GroupedFormSection {
+                        GroupedFormRow {
+                            Label {
+                                Text(error)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } icon: {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                            }
+                            .font(.callout)
+                            .foregroundStyle(.red)
+                        }
+                    }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(18)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity, alignment: .top)
         }
-        .formStyle(.grouped)
-        .frame(maxWidth: 640)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .scrollIndicators(.visible)
         .navigationTitle("AI 与 CLI")
         .onAppear {
             manager.refreshInstallationState()
@@ -209,10 +256,10 @@ struct AIIntegrationView: View {
             }
             Spacer(minLength: 12)
             Toggle("", isOn: permissionBinding(permission))
+                .toggleStyle(.switch)
                 .labelsHidden()
                 .accessibilityLabel(permission.title)
         }
-        .padding(.vertical, 2)
     }
 
     private func presetLabel(_ title: String, selected: Bool) -> some View {

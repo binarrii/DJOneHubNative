@@ -27,10 +27,12 @@ struct TrafficRoutingView: View {
                     }
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(18)
             .frame(maxWidth: 900, alignment: .leading)
             .frame(maxWidth: .infinity, alignment: .top)
         }
+        .scrollIndicators(.visible)
         .navigationTitle("应用分流")
         .onAppear {
             store.load()

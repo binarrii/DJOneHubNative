@@ -306,6 +306,7 @@ struct DiagnosticATView: View {
                     }
                 }
                 .padding(16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.visible)
             .onChange(of: history.count) { _ in
@@ -379,96 +380,99 @@ struct DiagnosticNotifyView: View {
     @State private var notifyBannerOff = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("通知调试").font(.headline)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("通知调试").font(.headline)
 
-            HStack(spacing: 8) {
-                Text("通知权限")
-                if let notifyAuth {
-                    Text(notifyAuth)
-                        .font(.callout)
-                        .foregroundStyle(notifyAuth == "已开启" ? Color.green : Color.orange)
-                } else {
-                    ProgressView().controlSize(.small)
-                }
-                if notifyBannerOff {
-                    Button("打开通知设置") {
-                        openNotifySettings()
+                HStack(spacing: 8) {
+                    Text("通知权限")
+                    if let notifyAuth {
+                        Text(notifyAuth)
+                            .font(.callout)
+                            .foregroundStyle(notifyAuth == "已开启" ? Color.green : Color.orange)
+                    } else {
+                        ProgressView().controlSize(.small)
                     }
-                    .controlSize(.small)
-                    .help("在系统设置中将通知样式改为横幅，通知才会弹出")
+                    if notifyBannerOff {
+                        Button("打开通知设置") {
+                            openNotifySettings()
+                        }
+                        .controlSize(.small)
+                        .help("在系统设置中将通知样式改为横幅，通知才会弹出")
+                    }
                 }
-            }
 
-            if let notifyFeedback {
-                Text(notifyFeedback)
-                    .font(.caption)
-                    .foregroundStyle(notifyFeedback.contains("成功") || notifyFeedback.contains("已发送") ? Color.secondary : Color.red)
-            }
-
-            HStack(spacing: 8) {
-                Button {
-                    simulateNotify()
-                } label: {
-                    Label("模拟短信通知", systemImage: "bell.badge")
+                if let notifyFeedback {
+                    Text(notifyFeedback)
+                        .font(.caption)
+                        .foregroundStyle(notifyFeedback.contains("成功") || notifyFeedback.contains("已发送") ? Color.secondary : Color.red)
                 }
-                .buttonStyle(.bordered)
-                .help("直接发送一条测试通知，验证新短信系统通知是否正常工作")
 
-                Button {
-                    simulateCallNotify()
-                } label: {
-                    Label("模拟来电通知", systemImage: "phone.fill")
+                HStack(spacing: 8) {
+                    Button {
+                        simulateNotify()
+                    } label: {
+                        Label("模拟短信通知", systemImage: "bell.badge")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("直接发送一条测试通知，验证新短信系统通知是否正常工作")
+
+                    Button {
+                        simulateCallNotify()
+                    } label: {
+                        Label("模拟来电通知", systemImage: "phone.fill")
+                    }
+                    .buttonStyle(.bordered)
+                    .help("直接弹出一张自定义来电卡片，验证来电提醒是否正常工作")
                 }
-                .buttonStyle(.bordered)
-                .help("直接弹出一张自定义来电卡片，验证来电提醒是否正常工作")
-            }
 
-            Divider()
+                Divider()
 
-            Text("未读计数调试")
-                .font(.callout.weight(.semibold))
+                Text("未读计数调试")
+                    .font(.callout.weight(.semibold))
 
-            HStack(spacing: 8) {
-                Button {
-                    attentionStore.incrementUnreadSMSForDebug()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("增加未读短信")
-                        if attentionStore.unreadSMSCount > 0 {
-                            AttentionBadge(
-                                count: attentionStore.unreadSMSCount,
-                                accessibilityName: "未读短信")
+                HStack(spacing: 8) {
+                    Button {
+                        attentionStore.incrementUnreadSMSForDebug()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("增加未读短信")
+                            if attentionStore.unreadSMSCount > 0 {
+                                AttentionBadge(
+                                    count: attentionStore.unreadSMSCount,
+                                    accessibilityName: "未读短信")
+                            }
                         }
                     }
-                }
-                .buttonStyle(.bordered)
-                .help("将未读短信计数增加 1，不创建真实短信")
+                    .buttonStyle(.bordered)
+                    .help("将未读短信计数增加 1，不创建真实短信")
 
-                Button {
-                    attentionStore.incrementUnviewedCallForDebug()
-                } label: {
-                    HStack(spacing: 6) {
-                        Text("增加未查看电话")
-                        if attentionStore.unviewedCallCount > 0 {
-                            AttentionBadge(
-                                count: attentionStore.unviewedCallCount,
-                                accessibilityName: "未查看电话")
+                    Button {
+                        attentionStore.incrementUnviewedCallForDebug()
+                    } label: {
+                        HStack(spacing: 6) {
+                            Text("增加未查看电话")
+                            if attentionStore.unviewedCallCount > 0 {
+                                AttentionBadge(
+                                    count: attentionStore.unviewedCallCount,
+                                    accessibilityName: "未查看电话")
+                            }
                         }
                     }
-                }
-                .buttonStyle(.bordered)
-                .help("将未查看电话计数增加 1，不创建真实通话记录")
+                    .buttonStyle(.bordered)
+                    .help("将未查看电话计数增加 1，不创建真实通话记录")
 
-                Button("计数清零") {
-                    attentionStore.clearForDebug()
+                    Button("计数清零") {
+                        attentionStore.clearForDebug()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(!attentionStore.hasAttention)
                 }
-                .buttonStyle(.bordered)
-                .disabled(!attentionStore.hasAttention)
             }
+            .padding(16)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(16)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .scrollIndicators(.visible)
         .onAppear { loadNotifyAuth() }
     }
 

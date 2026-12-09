@@ -213,6 +213,7 @@ struct ESIMView: View {
                     }
                 }
                 .padding(18)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .scrollIndicators(.visible)
         }

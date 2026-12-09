@@ -204,3 +204,107 @@ struct ServiceOffView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
+
+// MARK: - 通用分组卡片（供需要全宽 ScrollView + 居中限宽卡片的页面复用）
+
+struct GroupedFormSection<Content: View>: View {
+    let title: String?
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String? = nil, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let title {
+                Text(title)
+                    .font(.headline)
+                    .padding(.horizontal, 4)
+            }
+            VStack(alignment: .leading, spacing: 0) {
+                content()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color(nsColor: .controlBackgroundColor)))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+        }
+    }
+}
+
+struct GroupedFormRow<Content: View>: View {
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        content()
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct GroupedFormDivider: View {
+    var body: some View {
+        Divider()
+            .padding(.horizontal, 12)
+    }
+}
+
+struct GroupedValueText: View {
+    let value: String
+
+    var body: some View {
+        Text(value)
+            .font(.callout)
+            .foregroundStyle(.secondary)
+    }
+}
+
+struct GroupedLabeledRow<Content: View>: View {
+    let title: String
+    @ViewBuilder let content: () -> Content
+
+    init(_ title: String, @ViewBuilder content: @escaping () -> Content) {
+        self.title = title
+        self.content = content
+    }
+
+    init(_ title: String, value: String) where Content == GroupedValueText {
+        self.title = title
+        self.content = { GroupedValueText(value: value) }
+    }
+
+    var body: some View {
+        GroupedFormRow {
+            HStack(alignment: .center, spacing: 12) {
+                Text(title)
+                Spacer(minLength: 12)
+                content()
+            }
+        }
+    }
+}
+
+struct GroupedToggleRow: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        GroupedFormRow {
+            HStack(alignment: .center, spacing: 12) {
+                Text(title)
+                Spacer(minLength: 12)
+                Toggle("", isOn: $isOn)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .accessibilityLabel(title)
+            }
+        }
+    }
+}

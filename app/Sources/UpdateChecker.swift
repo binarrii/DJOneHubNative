@@ -183,7 +183,7 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    private let repo = "cr-zhichen/DJOneHubNative"
+    let repo = "binarrii/DJOneHubNative"
 
     @Published var channel: Channel {
         didSet {
@@ -201,6 +201,7 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var lastCheckDate: Date?
     /// 发现新版本且未被跳过时置位，由界面弹窗展示
     @Published var pendingUpdate: GitHubRelease?
+    private var hasCompletedCheck = false
 
     private static let channelKey = "updateChannel"
     private static let autoCheckKey = "updateAutoCheck"
@@ -253,10 +254,14 @@ final class UpdateChecker: ObservableObject {
         return latestVersion > installedVersion
     }
 
-    /// 最新版本号（去掉 v 前缀）
+    /// 最新版本号（去掉 v 前缀；不会展示低于当前版本的远端版本）
     var latestVersionString: String {
-        guard let latest = latestRelease else { return "-" }
-        return SemanticVersion.normalizedString(latest.tagName)
+        Self.displayLatestVersion(
+            currentVersion: currentVersion,
+            latestRelease: latestRelease,
+            hasCompletedCheck: hasCompletedCheck,
+            hasError: lastError != nil
+        )
     }
 
     /// 适合当前机器的 DMG 下载地址；找不到时回退到版本页面
@@ -308,6 +313,7 @@ final class UpdateChecker: ObservableObject {
 
             let matched = Self.selectLatestRelease(from: releases, for: channel)
             latestRelease = matched
+            hasCompletedCheck = true
             lastCheckDate = Date()
             UserDefaults.standard.set(lastCheckDate, forKey: Self.lastCheckKey)
             if updateAvailable && prompt {
@@ -349,7 +355,33 @@ final class UpdateChecker: ObservableObject {
         return machine == "arm64"
     }
 
-    /// 正式版渠道只接受稳定版；测试版渠道接受稳定版、Beta 与 RC，并按 SemVer 取最高版本。
+    /// 计算“最新版本”展示文案：不展示低于当前版本的远端版本；
+    /// 当前渠道无远端匹配但本次会话已完成成功检查时展示当前版本；未检查或检查出错时返回 "-"。
+    nonisolated static func displayLatestVersion(
+        currentVersion: String,
+        latestRelease: GitHubRelease?,
+        hasCompletedCheck: Bool,
+        hasError: Bool
+    ) -> String {
+        let normalizedCurrent = SemanticVersion.normalizedString(currentVersion)
+        let installedVersion = SemanticVersion(currentVersion)
+
+        if let latest = latestRelease {
+            if let latestVersion = SemanticVersion(latest.tagName),
+               let installedVersion,
+               latestVersion < installedVersion {
+                return normalizedCurrent
+            }
+            return SemanticVersion.normalizedString(latest.tagName)
+        }
+
+        if hasCompletedCheck && !hasError && installedVersion != nil && !normalizedCurrent.isEmpty {
+            return normalizedCurrent
+        }
+        return "-"
+    }
+
+    /// 正式版渠道只接受稳定版；测试版渠道接受稳定版、Beta、RC 以及无预发布后缀的 GitHub Pre-release，并按 SemVer 取最高版本。
     nonisolated static func selectLatestRelease(
         from releases: [GitHubRelease],
         for channel: Channel
@@ -365,7 +397,7 @@ final class UpdateChecker: ObservableObject {
                     return !candidate.release.prerelease && candidate.version.isStable
                 case .beta:
                     if candidate.release.prerelease {
-                        return candidate.version.isBetaOrReleaseCandidate
+                        return candidate.version.isStable || candidate.version.isBetaOrReleaseCandidate
                     }
                     return candidate.version.isStable
                 }
