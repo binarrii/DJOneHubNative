@@ -93,9 +93,9 @@ jobs:
             echo "verified minos $EXPECTED_MINOS: $binary"
           }
 
-          lipo -verify_arch arm64 x86_64 dist/DJOneHub.app/Contents/MacOS/DJOneHub
-          lipo -verify_arch arm64 dist/DJOneHub-arm64.app/Contents/MacOS/DJOneHub
-          lipo -verify_arch x86_64 dist/DJOneHub-x86_64.app/Contents/MacOS/DJOneHub
+          lipo dist/DJOneHub.app/Contents/MacOS/DJOneHub -verify_arch arm64 x86_64
+          lipo dist/DJOneHub-arm64.app/Contents/MacOS/DJOneHub -verify_arch arm64
+          lipo dist/DJOneHub-x86_64.app/Contents/MacOS/DJOneHub -verify_arch x86_64
 
           for app in \
             dist/DJOneHub.app \

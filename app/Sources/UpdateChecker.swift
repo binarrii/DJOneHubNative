@@ -244,7 +244,7 @@ final class UpdateChecker: ObservableObject {
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    var binaryArchitecture: String {
+    var binaryArchitecture: String? {
         if let architectures = Bundle.main.executableArchitectures?.map(\.intValue),
            !architectures.isEmpty {
             let archSet = Set(architectures)
@@ -259,21 +259,23 @@ final class UpdateChecker: ObservableObject {
             if hasX86_64 {
                 return "x86_64"
             }
+            return nil
         }
         #if arch(arm64)
         return "arm64"
         #elseif arch(x86_64)
         return "x86_64"
         #else
-        return "未知架构"
+        return nil
         #endif
     }
 
     var versionSummaryText: String {
+        let archSuffix = binaryArchitecture.map { " · \($0)" } ?? ""
         if let gitCommit {
-            return "版本 \(currentVersion) · \(binaryArchitecture)（构建 \(buildNumber) · \(gitCommit)）"
+            return "版本 \(currentVersion)\(archSuffix)（构建 \(buildNumber) · \(gitCommit)）"
         }
-        return "版本 \(currentVersion) · \(binaryArchitecture)（构建 \(buildNumber)）"
+        return "版本 \(currentVersion)\(archSuffix)（构建 \(buildNumber)）"
     }
 
     /// 是否存在可用更新（已被跳过的版本不计入）
