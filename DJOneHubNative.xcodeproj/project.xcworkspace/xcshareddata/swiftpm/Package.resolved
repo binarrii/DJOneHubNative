@@ -1,5 +1,5 @@
 {
-  "originHash" : "274ca3f213fb18c7ff31b1a6f45dd09673b5e0485c615f71d9d38920ed6b9c32",
+  "originHash" : "399f865237df81bb60d33a37fbfbe58c4bbe00394473e57d005577feb7f90fc2",
   "pins" : [
     {
       "identity" : "awesome",
@@ -8,6 +8,15 @@
       "state" : {
         "revision" : "40c68d0ca2b143c1118e636518706a4b8332777b",
         "version" : "2.4.0"
+      }
+    },
+    {
+      "identity" : "phonenumberkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/marmelroy/PhoneNumberKit",
+      "state" : {
+        "revision" : "169ab10234347fb19b37441f2867ace896a284b0",
+        "version" : "4.3.0"
       }
     }
   ],

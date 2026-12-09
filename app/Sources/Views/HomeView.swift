@@ -129,7 +129,7 @@ struct HomeView: View {
             Text("模块重启会导致网络临时中断，正在进行的下载或写入操作会被打断。")
         }
         .sheet(item: $editingPhoneTarget) { target in
-            PhoneNumberNoteSheet(iccid: target.iccid) {
+            PhoneNumberNoteSheet(iccid: target.iccid, imsi: target.imsi) {
                 store.refresh()
             }
         }
@@ -260,9 +260,12 @@ struct HomeView: View {
 
     private var phoneNumberRow: some View {
         let iccid = status?.iccid?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let imsi = status?.imsi?.trimmingCharacters(in: .whitespacesAndNewlines)
         let msisdn = status?.msisdn?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let simInserted = status?.simInserted == true
         let source = status?.msisdnSource
+        let formatted = PhoneNumberFormatter.shared.format(msisdn, imsi: imsi, iccid: iccid)
+        let copyToken = "msisdn:\(msisdn)"
 
         return HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text("本机号码")
@@ -276,18 +279,35 @@ struct HomeView: View {
             } else if !msisdn.isEmpty {
                 HStack(alignment: .center, spacing: 6) {
                     Button {
-                        copyValue(msisdn)
+                        copyValue(formatted.compactE164, feedbackKey: copyToken)
                     } label: {
-                        Text(copiedValue == msisdn ? "已复制 ✓" : msisdn)
-                            .foregroundStyle(copiedValue == msisdn ? Color.green : Color.primary)
+                        Text(copiedValue == copyToken ? "已复制 ✓" : formatted.displayInternational)
+                            .foregroundStyle(copiedValue == copyToken ? Color.green : Color.primary)
                             .lineLimit(1)
                             .truncationMode(.middle)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .help("点击复制本机号码")
-                    .accessibilityLabel("本机号码 \(msisdn)")
-                    .accessibilityHint("点击复制本机号码")
+                    .help(formatted.isRecognized
+                          ? "点击复制 \(formatted.compactE164)（右键可选其他格式）"
+                          : "点击复制本机号码")
+                    .accessibilityLabel("本机号码 \(formatted.displayInternational)")
+                    .accessibilityHint("点击复制国际号码")
+                    .contextMenu {
+                        Button("复制国际号码（\(formatted.compactE164)）") {
+                            copyValue(formatted.compactE164, feedbackKey: copyToken)
+                        }
+                        if let national = formatted.compactNational, national != formatted.compactE164 {
+                            Button("复制本地号码（\(national)）") {
+                                copyValue(national, feedbackKey: copyToken)
+                            }
+                        }
+                        if formatted.displayInternational != formatted.compactE164 {
+                            Button("复制展示格式（\(formatted.displayInternational)）") {
+                                copyValue(formatted.displayInternational, feedbackKey: copyToken)
+                            }
+                        }
+                    }
 
                     if let badge = msisdnSourceBadge(source) {
                         Text(badge.title)
@@ -300,20 +320,23 @@ struct HomeView: View {
                             .help(badge.help)
                     }
 
-                    Spacer(minLength: 0)
-
                     if source != "sim", !iccid.isEmpty {
                         Button {
-                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid)
+                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid, imsi: imsi)
                         } label: {
                             Image(systemName: "pencil")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .padding(2)
+                                .contentShape(Rectangle())
                         }
                         .buttonStyle(.plain)
+                        .fixedSize()
                         .help("修改备注号码")
                         .accessibilityLabel("修改本机号码备注")
                     }
+
+                    Spacer(minLength: 0)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             } else {
@@ -322,7 +345,7 @@ struct HomeView: View {
                         .foregroundStyle(.secondary)
                     if !iccid.isEmpty {
                         Button("补录") {
-                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid)
+                            editingPhoneTarget = PhoneNumberEditTarget(iccid: iccid, imsi: imsi)
                         }
                         .buttonStyle(.plain)
                         .font(.caption)
@@ -691,13 +714,14 @@ struct HomeView: View {
         .font(.callout)
     }
 
-    private func copyValue(_ value: String) {
+    private func copyValue(_ value: String, feedbackKey: String? = nil) {
+        let token = feedbackKey ?? value
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        copiedValue = value
+        copiedValue = token
         Task {
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if copiedValue == value {
+            if copiedValue == token {
                 copiedValue = nil
             }
         }
@@ -900,6 +924,7 @@ struct WaterfallLayout: Layout {
 
 private struct PhoneNumberEditTarget: Identifiable {
     let iccid: String
+    let imsi: String?
     var id: String { iccid }
 }
 
@@ -907,6 +932,7 @@ private struct PhoneNumberEditTarget: Identifiable {
 private struct PhoneNumberNoteSheet: View {
     @Environment(\.dismiss) private var dismiss
     let iccid: String
+    let imsi: String?
     let onSaved: () -> Void
 
     @State private var phone = ""
@@ -925,11 +951,19 @@ private struct PhoneNumberNoteSheet: View {
         phone.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private var formattedPreview: FormattedPhoneNumber {
+        PhoneNumberFormatter.shared.format(trimmedPhone, imsi: imsi, iccid: iccid)
+    }
+
+    private var normalizedPhoneForSave: String {
+        trimmedPhone.isEmpty ? "" : formattedPreview.compactE164
+    }
+
     private var validationError: String? {
-        if trimmedPhone.count > 80 {
+        if normalizedPhoneForSave.count > 80 {
             return "本地备注号码最多 80 个字符。"
         }
-        if saveToModule && trimmedPhone.count > 40 {
+        if saveToModule && normalizedPhoneForSave.count > 40 {
             return "模块资料库号码最多 40 个字符。"
         }
         return nil
@@ -955,7 +989,7 @@ private struct PhoneNumberNoteSheet: View {
                 .padding(.vertical, 6)
             } else {
                 VStack(alignment: .leading, spacing: 10) {
-                    TextField("如 +86138XXXXXXXX", text: $phone)
+                    TextField("支持各国号码，如 +86 138… / +1 (213)…", text: $phone)
                         .textFieldStyle(.roundedBorder)
                         .disabled(isSaving)
                         .onSubmit {
@@ -963,6 +997,20 @@ private struct PhoneNumberNoteSheet: View {
                                 save()
                             }
                         }
+
+                    if !trimmedPhone.isEmpty {
+                        if formattedPreview.isRecognized {
+                            Text(normalizedPhoneForSave == trimmedPhone
+                                 ? "识别格式：\(formattedPreview.displayInternational)"
+                                 : "识别格式：\(formattedPreview.displayInternational)（将保存为 \(normalizedPhoneForSave)）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("未匹配标准国际号码规则，将按输入原样保存。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
 
                     Toggle("同时保存到模块资料库", isOn: $saveToModule)
                         .disabled(moduleStatus == nil || isSaving)
@@ -1120,7 +1168,7 @@ private struct PhoneNumberNoteSheet: View {
         isSaving = true
         statusMessage = nil
         let targetICCID = matchedICCIDKey ?? iccid
-        let newPhone = trimmedPhone
+        let newPhone = normalizedPhoneForSave
         let labelToKeep = existingLabel
         let tagsToKeep = existingTags
         let shouldSaveToModule = saveToModule

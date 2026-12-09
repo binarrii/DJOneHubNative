@@ -663,8 +663,8 @@ struct ProfileRow: View {
                 HStack(spacing: 10) {
                     Text("ICCID \(profile.iccid)")
                         .font(.caption.monospaced()).foregroundStyle(.secondary)
-                    if let note, let label = note.label, !label.isEmpty {
-                        Text("备注：\(label)\(note.phone.map { " · \($0)" } ?? "")")
+                    if let noteSummary = formattedNoteSummary(note, iccid: profile.iccid) {
+                        Text("备注：\(noteSummary)")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                 }
@@ -716,6 +716,17 @@ struct ProfileRow: View {
             lineWidth: isEditing ? 2 : 1))
         .opacity(profile.isEnabled ? 1 : 0.75)
         .accessibilityElement(children: .contain)
+    }
+
+    private func formattedNoteSummary(_ note: ProfileNote?, iccid: String) -> String? {
+        guard let note else { return nil }
+        let label = note.label?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let rawPhone = note.phone?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let formattedPhone = rawPhone.isEmpty
+            ? ""
+            : PhoneNumberFormatter.shared.format(rawPhone, imsi: nil, iccid: iccid).displayInternational
+        let parts = [label, formattedPhone].filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 }
 
@@ -1441,8 +1452,23 @@ struct ProfileNoteView: View {
                 }
                 GridRow {
                     Text("电话号码")
-                    TextField("如 +86138XXXXXXXX", text: $phone)
-                        .textFieldStyle(.roundedBorder)
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("支持各国号码，如 +86 138… / +1 (213)…", text: $phone)
+                            .textFieldStyle(.roundedBorder)
+                        if !trimmedPhone.isEmpty {
+                            if formattedPhonePreview.isRecognized {
+                                Text(normalizedPhoneForSave == trimmedPhone
+                                     ? "识别格式：\(formattedPhonePreview.displayInternational)"
+                                     : "识别格式：\(formattedPhonePreview.displayInternational)（将保存为 \(normalizedPhoneForSave)）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            } else {
+                                Text("未匹配标准国际号码规则，将按输入原样保存。")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
                 }
                 GridRow {
                     Text("标签")
@@ -1503,15 +1529,27 @@ struct ProfileNoteView: View {
         .interactiveDismissDisabled(busy)
     }
 
+    private var trimmedPhone: String {
+        phone.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var formattedPhonePreview: FormattedPhoneNumber {
+        PhoneNumberFormatter.shared.format(trimmedPhone, imsi: nil, iccid: profile.iccid)
+    }
+
+    private var normalizedPhoneForSave: String {
+        trimmedPhone.isEmpty ? "" : formattedPhonePreview.compactE164
+    }
+
     private var fieldsFitSelectedDestinations: Bool {
         fieldLimitMessage == nil
     }
 
     private var fieldLimitMessage: String? {
-        if label.count > 80 || phone.count > 80 || tags.count > 200 {
+        if label.count > 80 || normalizedPhoneForSave.count > 80 || tags.count > 200 {
             return "本地字段超过上限（名称 80、号码 80、标签 200）。"
         }
-        if saveToModule && (label.count > 48 || phone.count > 40 || tags.count > 48) {
+        if saveToModule && (label.count > 48 || normalizedPhoneForSave.count > 40 || tags.count > 48) {
             return "模块字段超过上限（名称 48、号码 40、标签 48）。"
         }
         return nil
@@ -1520,6 +1558,7 @@ struct ProfileNoteView: View {
     private func save() {
         busy = true
         statusMessage = nil
+        let phoneToSave = normalizedPhoneForSave
         Task {
             let client = APIClient()
             var localError: String?
@@ -1533,7 +1572,7 @@ struct ProfileNoteView: View {
                     body: SaveNoteRequest(
                         iccid: context.profile.iccid,
                         label: label,
-                        phone: phone,
+                        phone: phoneToSave,
                         tags: tags))
                 localSaved = true
             } catch {
@@ -1547,7 +1586,7 @@ struct ProfileNoteView: View {
                         body: SaveModuleNoteRequest(
                             iccid: context.profile.iccid,
                             label: label,
-                            phone: phone,
+                            phone: phoneToSave,
                             tags: tags))
                     moduleSaved = true
                 } catch {

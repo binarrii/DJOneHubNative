@@ -130,6 +130,14 @@ struct SMSItem: Decodable, Identifiable {
     var isArchived: Bool { archived == true }
     /// 是否为发送的短信
     var isOutgoing: Bool { direction == "out" }
+    /// 会话分组键：与短信页会话列表分组规则一致
+    var conversationKey: String {
+        Self.conversationKey(for: sender)
+    }
+
+    static func conversationKey(for sender: String?) -> String {
+        sender ?? "未知号码"
+    }
 
     enum CodingKeys: String, CodingKey {
         case backendID = "id"

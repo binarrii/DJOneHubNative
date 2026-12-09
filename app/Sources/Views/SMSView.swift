@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 /// 短信会话：左侧会话列表（按号码分组），右侧聊天界面
@@ -13,7 +14,7 @@ struct SMSView: View {
     @State private var deleteError: String?
 
     private var conversations: [Conversation] {
-        Dictionary(grouping: smsStore.items) { $0.sender ?? "未知号码" }
+        Dictionary(grouping: smsStore.items) { $0.conversationKey }
             .map { Conversation(phone: $0.key, messages: $0.value.sorted { $0.timestamp < $1.timestamp }) }
             .sorted { $0.lastTimestamp > $1.lastTimestamp }
     }
@@ -35,13 +36,27 @@ struct SMSView: View {
         }
         .navigationTitle("短信")
         .onAppear {
-            smsStore.viewingSMS = true
+            smsStore.handleSMSViewAppeared(selectedPhone: selectedPhone)
             attentionStore.markSMSViewed()
             smsStore.refresh()
             openPendingConversation()
         }
         .onDisappear {
-            smsStore.viewingSMS = false
+            smsStore.handleSMSViewDisappeared()
+        }
+        .onChange(of: selectedPhone) { newPhone in
+            smsStore.setActiveConversation(newPhone)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            smsStore.handleAppDidBecomeActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            smsStore.handleAppDidResignActive()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification)) { note in
+            if let window = note.object as? NSWindow, !(window is NSPanel), window.parent == nil {
+                smsStore.handleAppDidBecomeActive()
+            }
         }
         .onChange(of: smsStore.pendingOpenSender) { sender in
             if sender != nil {
@@ -149,6 +164,7 @@ struct SMSView: View {
     private func openPendingConversation() {
         guard let sender = smsStore.pendingOpenSender else { return }
         selectedPhone = sender
+        smsStore.setActiveConversation(sender)
         smsStore.consumeOpenRequest()
     }
 
@@ -157,9 +173,31 @@ struct SMSView: View {
     private var conversationList: some View {
         List(selection: $selectedPhone) {
             ForEach(conversations) { conversation in
-                ConversationRow(conversation: conversation)
+                let unreadCount = smsStore.unreadCount(for: conversation.phone)
+                ConversationRow(
+                    conversation: conversation,
+                    unreadCount: unreadCount,
+                    isSelected: selectedPhone == conversation.phone)
                     .tag(conversation.phone)
                     .contextMenu {
+                        if unreadCount > 0 {
+                            Button("标为已读") {
+                                smsStore.markConversationRead(conversation.phone, clearDisplayedDivider: true)
+                            }
+                            if conversation.senderForDeletion != nil {
+                                Divider()
+                            }
+                        } else if let latestIncoming = conversation.messages.last(where: { !$0.isOutgoing }) {
+                            Button("标为未读") {
+                                smsStore.markUnread(
+                                    from: latestIncoming,
+                                    in: conversation.messages,
+                                    phone: conversation.phone)
+                            }
+                            if conversation.senderForDeletion != nil {
+                                Divider()
+                            }
+                        }
                         if let sender = conversation.senderForDeletion {
                             Button("删除该号码的全部短信…", role: .destructive) {
                                 deleteTarget = .conversation(
@@ -254,9 +292,13 @@ struct Conversation: Identifiable {
 
 struct ConversationRow: View {
     let conversation: Conversation
+    let unreadCount: Int
+    let isSelected: Bool
+
+    private var hasUnread: Bool { unreadCount > 0 }
 
     var body: some View {
-        HStack(spacing: 10) {
+        HStack(alignment: .center, spacing: 10) {
             VStack(alignment: .leading, spacing: 3) {
                 Text(conversation.phone)
                     .font(.headline)
@@ -274,19 +316,38 @@ struct ConversationRow: View {
                     .font(.caption)
                 }
             }
-            Spacer()
-            if let last = conversation.lastMessage {
-                Text(last.timestamp.formatted(date: .omitted, time: .shortened))
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
+            Spacer(minLength: 6)
+            VStack(alignment: .trailing, spacing: 5) {
+                if hasUnread {
+                    Circle()
+                        .fill(isSelected ? Color.white : Color.blue)
+                        .frame(width: 8, height: 8)
+                        .transition(.scale.combined(with: .opacity))
+                        .accessibilityHidden(true)
+                }
+                if let last = conversation.lastMessage {
+                    Text(last.timestamp.formatted(date: .omitted, time: .shortened))
+                        .font(.caption2)
+                        .monospacedDigit()
+                        .foregroundStyle(hasUnread && !isSelected ? .secondary : .tertiary)
+                }
             }
         }
         .padding(.vertical, 4)
+        .animation(.easeInOut(duration: 0.18), value: hasUnread)
+        .accessibilityElement(children: .combine)
+        .accessibilityValue(hasUnread ? "有 \(unreadCount) 条未读短信" : "")
     }
 }
 
 /// 聊天界面：气泡列表 + 输入框
 struct ConversationDetailView: View {
+    private static let unreadDividerScrollID = "sms-unread-messages-divider"
+    private static let bottomScrollID = "sms-bottom-scroll-anchor"
+    private static let scrollCoordinateSpace = "sms-conversation-scroll"
+    private static let bottomContentMargin: CGFloat = 16
+
+    @EnvironmentObject private var smsStore: SMSStore
     let conversation: Conversation
     let onOpenMessage: (SMSItem) -> Void
     let onDeleteMessage: (SMSItem) -> Void
@@ -295,8 +356,22 @@ struct ConversationDetailView: View {
 
     @State private var draft = ""
     @State private var sending = false
+    @State private var hasOccludedMessagesBelow = false
+    @State private var legacyViewportHeight: CGFloat = 0
+    @State private var lastMessageCount = 0
+
+    private var unreadIDs: Set<String> {
+        smsStore.effectiveUnreadIDs(for: conversation.phone)
+    }
+
+    private var firstUnreadID: String? {
+        conversation.messages.first(where: { !$0.isOutgoing && unreadIDs.contains($0.id) })?.id
+    }
 
     var body: some View {
+        let activeUnreadIDs = unreadIDs
+        let dividerTargetID = firstUnreadID
+
         VStack(spacing: 0) {
             HStack {
                 Text(conversation.phone)
@@ -310,33 +385,98 @@ struct ConversationDetailView: View {
 
             ScrollViewReader { proxy in
                 ScrollView {
-                    VStack(spacing: 8) {
-                        ForEach(conversation.messages) { item in
-                            MessageBubble(
-                                item: item,
-                                conversationSender: conversation.senderForDeletion,
-                                onOpen: { onOpenMessage(item) },
-                                onDelete: { onDeleteMessage(item) },
-                                onDeleteConversation: { sender in
-                                    onDeleteConversation(sender, conversation.messages.count)
-                                })
-                            .id(item.id)
+                    VStack(spacing: 0) {
+                        VStack(spacing: 8) {
+                            ForEach(Array(conversation.messages.enumerated()), id: \.element.id) { index, item in
+                                if item.id == dividerTargetID {
+                                    UnreadMessagesDivider()
+                                        .padding(.top, index == 0 ? 2 : 6)
+                                        .padding(.bottom, 4)
+                                        .id(Self.unreadDividerScrollID)
+                                        .transition(.opacity)
+                                }
+                                MessageBubble(
+                                    item: item,
+                                    conversationSender: conversation.senderForDeletion,
+                                    onOpen: {
+                                        smsStore.noteDisplayedUnreadInteracted(for: conversation.phone)
+                                        onOpenMessage(item)
+                                    },
+                                    onMarkUnread: item.isOutgoing ? nil : {
+                                        smsStore.markUnread(
+                                            from: item,
+                                            in: conversation.messages,
+                                            phone: conversation.phone)
+                                    },
+                                    onMarkRead: !activeUnreadIDs.isEmpty ? {
+                                        smsStore.markConversationRead(conversation.phone, clearDisplayedDivider: true)
+                                    } : nil,
+                                    onDelete: { onDeleteMessage(item) },
+                                    onDeleteConversation: { sender in
+                                        onDeleteConversation(sender, conversation.messages.count)
+                                    })
+                                .id(item.id)
+                            }
                         }
+                        .background {
+                            if #unavailable(macOS 15.0) {
+                                LegacyScrollBottomVisibilityObserver(
+                                    coordinateSpace: Self.scrollCoordinateSpace,
+                                    viewportHeight: legacyViewportHeight,
+                                    hasMessages: !conversation.messages.isEmpty)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.top, 16)
+                        .padding(.bottom, Self.bottomContentMargin - 1)
+                        .frame(maxWidth: .infinity)
+                        .animation(.easeInOut(duration: 0.2), value: dividerTargetID)
+
+                        Color.clear
+                            .frame(height: 1)
+                            .id(Self.bottomScrollID)
                     }
-                    .padding(16)
                     .frame(maxWidth: .infinity)
                 }
                 .scrollIndicators(.visible)
-                .onAppear {
-                    if let last = conversation.messages.last {
-                        proxy.scrollTo(last.id, anchor: .bottom)
+                .modifier(
+                    ScrollBottomOcclusionModifier(
+                        coordinateSpace: Self.scrollCoordinateSpace,
+                        bottomMargin: Self.bottomContentMargin,
+                        hasMessages: !conversation.messages.isEmpty,
+                        legacyViewportHeight: $legacyViewportHeight,
+                        hasOccludedMessagesBelow: $hasOccludedMessagesBelow
+                    )
+                )
+                .overlay(alignment: .bottomTrailing) {
+                    if hasOccludedMessagesBelow {
+                        ScrollToBottomFloatingButton {
+                            withAnimation(.easeInOut(duration: 0.24)) {
+                                proxy.scrollTo(Self.bottomScrollID, anchor: .bottom)
+                            }
+                        }
+                        .padding(.trailing, 22)
+                        .padding(.bottom, 14)
+                        .transition(
+                            .opacity
+                                .combined(with: .scale(scale: 0.86))
+                                .combined(with: .move(edge: .bottom))
+                        )
                     }
                 }
-                .onChange(of: conversation.messages.count) { _ in
-                    if let last = conversation.messages.last {
-                        withAnimation {
-                            proxy.scrollTo(last.id, anchor: .bottom)
-                        }
+                .animation(.easeOut(duration: 0.18), value: hasOccludedMessagesBelow)
+                .onAppear {
+                    scrollOnConversationEntry(proxy: proxy)
+                }
+                .onChange(of: conversation.id) { _ in
+                    hasOccludedMessagesBelow = false
+                    scrollOnConversationEntry(proxy: proxy)
+                }
+                .onChange(of: conversation.messages.count) { newCount in
+                    let previousCount = lastMessageCount
+                    lastMessageCount = newCount
+                    if newCount > previousCount {
+                        scrollToAppropriatePosition(proxy: proxy, animated: previousCount > 0)
                     }
                 }
             }
@@ -364,6 +504,33 @@ struct ConversationDetailView: View {
         }
     }
 
+    private func scrollOnConversationEntry(proxy: ScrollViewProxy) {
+        let targetPhone = conversation.phone
+        lastMessageCount = conversation.messages.count
+        scrollToAppropriatePosition(proxy: proxy, animated: false)
+        DispatchQueue.main.async {
+            guard conversation.phone == targetPhone else { return }
+            scrollToAppropriatePosition(proxy: proxy, animated: false)
+        }
+    }
+
+    private func scrollToAppropriatePosition(proxy: ScrollViewProxy, animated: Bool) {
+        let scrollAction = {
+            if firstUnreadID != nil {
+                proxy.scrollTo(Self.unreadDividerScrollID, anchor: .center)
+            } else if !conversation.messages.isEmpty {
+                proxy.scrollTo(Self.bottomScrollID, anchor: .bottom)
+            }
+        }
+        if animated {
+            withAnimation(.easeInOut(duration: 0.24)) {
+                scrollAction()
+            }
+        } else {
+            scrollAction()
+        }
+    }
+
     private func send() {
         let message = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !message.isEmpty, !sending else { return }
@@ -377,6 +544,7 @@ struct ConversationDetailView: View {
                 await MainActor.run {
                     sending = false
                     draft = ""
+                    smsStore.markConversationRead(conversation.phone, clearDisplayedDivider: true)
                     onSent()
                 }
             } catch {
@@ -388,11 +556,236 @@ struct ConversationDetailView: View {
     }
 }
 
+private struct HasOccludedMessagesPreferenceKey: PreferenceKey {
+    static var defaultValue = false
+
+    static func reduce(value: inout Bool, nextValue: () -> Bool) {
+        value = nextValue()
+    }
+}
+
+private struct LegacyScrollBottomVisibilityObserver: View {
+    let coordinateSpace: String
+    let viewportHeight: CGFloat
+    let hasMessages: Bool
+
+    var body: some View {
+        GeometryReader { geo in
+            let isOccluded = hasMessages
+                && viewportHeight > 0
+                && geo.frame(in: .named(coordinateSpace)).maxY > viewportHeight + 1.5
+            Color.clear
+                .preference(key: HasOccludedMessagesPreferenceKey.self, value: isOccluded)
+        }
+    }
+}
+
+private struct ScrollBottomOcclusionModifier: ViewModifier {
+    let coordinateSpace: String
+    let bottomMargin: CGFloat
+    let hasMessages: Bool
+    @Binding var legacyViewportHeight: CGFloat
+    @Binding var hasOccludedMessagesBelow: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 15.0, *) {
+            content
+                .onScrollGeometryChange(for: Bool.self) { geometry in
+                    guard hasMessages,
+                          geometry.containerSize.height > 0,
+                          geometry.contentSize.height > geometry.containerSize.height + 1.5 else {
+                        return false
+                    }
+                    let lastMessageBottomY = geometry.contentSize.height - bottomMargin
+                    return lastMessageBottomY > geometry.visibleRect.maxY + 1.5
+                } action: { _, isOccluded in
+                    if hasOccludedMessagesBelow != isOccluded {
+                        hasOccludedMessagesBelow = isOccluded
+                    }
+                }
+        } else {
+            content
+                .coordinateSpace(name: coordinateSpace)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear
+                            .onAppear {
+                                legacyViewportHeight = geo.size.height
+                            }
+                            .onChange(of: geo.size.height) { newHeight in
+                                legacyViewportHeight = newHeight
+                            }
+                    }
+                )
+                .onPreferenceChange(HasOccludedMessagesPreferenceKey.self) { isOccluded in
+                    if hasOccludedMessagesBelow != isOccluded {
+                        hasOccludedMessagesBelow = isOccluded
+                    }
+                }
+        }
+    }
+}
+
+/// 聊天区右下角浮动回底按钮：仅在下方存在未完整显示的消息时出现
+private struct ScrollToBottomFloatingButton: View {
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: "arrow.down")
+                .font(.system(size: 13, weight: .semibold))
+        }
+        .buttonStyle(ScrollToBottomButtonStyle())
+        .help("跳转到最底部")
+        .accessibilityLabel("跳转到最底部最新消息")
+    }
+}
+
+private struct ScrollToBottomButtonStyle: ButtonStyle {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var isHovering = false
+
+    private var strokeColor: Color {
+        if isHovering {
+            return Color.accentColor.opacity(colorSchemeContrast == .increased ? 0.65 : 0.45)
+        }
+        return Color(nsColor: .separatorColor)
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isHovering ? Color.accentColor : Color.primary.opacity(0.82))
+            .frame(width: 34, height: 34)
+            .background {
+                ZStack {
+                    Circle()
+                        .fill(.ultraThinMaterial)
+                    Circle()
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(colorScheme == .dark ? 0.82 : 0.88))
+                    Circle()
+                        .fill(Color.accentColor.opacity(isHovering ? 0.10 : 0))
+                }
+            }
+            .overlay {
+                Circle()
+                    .strokeBorder(strokeColor, lineWidth: 1)
+            }
+            .shadow(
+                color: Color.black.opacity(colorScheme == .dark ? 0.28 : 0.09),
+                radius: 5,
+                x: 0,
+                y: 2
+            )
+            .scaleEffect(configuration.isPressed ? 0.93 : 1.0)
+            .animation(.easeOut(duration: 0.14), value: configuration.isPressed)
+            .animation(.easeOut(duration: 0.14), value: isHovering)
+            .contentShape(Circle())
+            .onHover { hovering in
+                isHovering = hovering
+            }
+    }
+}
+
+/// 未读消息分隔线：两侧渐变细线 + 居中柔和胶囊标签
+private struct UnreadMessagesDivider: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    private var isHighContrast: Bool {
+        colorSchemeContrast == .increased
+    }
+
+    private var lineNearOpacity: Double {
+        if isHighContrast { return 0.72 }
+        return colorScheme == .dark ? 0.48 : 0.38
+    }
+
+    private var lineMidOpacity: Double {
+        if isHighContrast { return 0.36 }
+        return colorScheme == .dark ? 0.20 : 0.14
+    }
+
+    private var pillFillOpacity: Double {
+        if isHighContrast { return colorScheme == .dark ? 0.24 : 0.14 }
+        return colorScheme == .dark ? 0.15 : 0.08
+    }
+
+    private var pillStrokeOpacity: Double {
+        if isHighContrast { return 0.65 }
+        return colorScheme == .dark ? 0.34 : 0.22
+    }
+
+    var body: some View {
+        HStack(spacing: 10) {
+            LinearGradient(
+                colors: [
+                    Color.accentColor.opacity(0),
+                    Color.accentColor.opacity(lineMidOpacity),
+                    Color.accentColor.opacity(lineNearOpacity),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 1)
+
+            HStack(spacing: 5.5) {
+                ZStack {
+                    Circle()
+                        .fill(Color.accentColor.opacity(colorScheme == .dark ? 0.26 : 0.18))
+                        .frame(width: 9, height: 9)
+                    Circle()
+                        .fill(Color.accentColor)
+                        .frame(width: 4.5, height: 4.5)
+                }
+
+                Text("以下为未读消息")
+                    .font(.caption.weight(.medium))
+                    .tracking(0.3)
+            }
+            .foregroundStyle(Color.accentColor)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 3.5)
+            .background {
+                ZStack {
+                    Capsule(style: .continuous)
+                        .fill(Color(nsColor: .textBackgroundColor))
+                    Capsule(style: .continuous)
+                        .fill(Color.accentColor.opacity(pillFillOpacity))
+                }
+            }
+            .overlay {
+                Capsule(style: .continuous)
+                    .strokeBorder(Color.accentColor.opacity(pillStrokeOpacity), lineWidth: 1)
+            }
+            .fixedSize()
+
+            LinearGradient(
+                colors: [
+                    Color.accentColor.opacity(lineNearOpacity),
+                    Color.accentColor.opacity(lineMidOpacity),
+                    Color.accentColor.opacity(0),
+                ],
+                startPoint: .leading,
+                endPoint: .trailing
+            )
+            .frame(height: 1)
+        }
+        .padding(.horizontal, 6)
+        .frame(maxWidth: 560)
+        .frame(maxWidth: .infinity)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("未读消息分隔线，以下为未读消息")
+    }
+}
+
 /// 聊天气泡
 struct MessageBubble: View {
     let item: SMSItem
     let conversationSender: String?
     let onOpen: () -> Void
+    var onMarkUnread: (() -> Void)? = nil
+    var onMarkRead: (() -> Void)? = nil
     let onDelete: () -> Void
     let onDeleteConversation: (String) -> Void
 
@@ -441,6 +834,18 @@ struct MessageBubble: View {
         .contextMenu {
             Button("查看详情") {
                 onOpen()
+            }
+
+            if let onMarkUnread {
+                Button("标为未读") {
+                    onMarkUnread()
+                }
+            }
+
+            if let onMarkRead {
+                Button("标为已读") {
+                    onMarkRead()
+                }
             }
 
             Divider()
@@ -594,6 +999,7 @@ struct SMSDetailView: View {
 /// 清空短信存储：SIM 卡 / 模块 / 本机 可多选
 struct SMSClearView: View {
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var smsStore: SMSStore
     let onDone: () -> Void
 
     @State private var clearSM = false
@@ -652,6 +1058,9 @@ struct SMSClearView: View {
                 let _: SMSClearResult = try await client.send(
                     "api/sms/clear",
                     body: SMSClearRequest(sm: clearSM, me: clearME, local: clearLocal))
+                if clearSM && clearME && clearLocal {
+                    smsStore.clearAllUnread()
+                }
                 clearing = false
                 onDone()
                 dismiss()

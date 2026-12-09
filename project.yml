@@ -9,6 +9,9 @@ packages:
   Awesome:
     url: https://github.com/LiveUI/Awesome
     from: 2.0.0
+  PhoneNumberKit:
+    url: https://github.com/marmelroy/PhoneNumberKit
+    from: 4.0.0
 
 settings:
   base:
@@ -19,7 +22,7 @@ settings:
     CODE_SIGN_IDENTITY: "-"
     ENABLE_APP_SANDBOX: NO
     ENABLE_HARDENED_RUNTIME: NO
-    MARKETING_VERSION: "1.1.6"
+    MARKETING_VERSION: "1.1.7"
     CURRENT_PROJECT_VERSION: "1"
     DISPLAY_NAME: "DJOneHub"
 
@@ -36,6 +39,7 @@ targets:
         type: folder
     dependencies:
       - package: Awesome
+      - package: PhoneNumberKit
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.djonehub.native

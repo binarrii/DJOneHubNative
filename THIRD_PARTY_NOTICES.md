@@ -54,4 +54,9 @@ The source repository includes vendored dependencies under `third_party/` so the
 | golang.org/x/text | `third_party/x-text/LICENSE` |
 | multierr | `third_party/multierr/LICENSE.txt` |
 
-Dependencies fetched through Go modules retain their own licenses and copyright notices. This file is informational and does not replace any component's full license text.
+Dependencies fetched through Go modules and Swift Package Manager retain their own licenses and copyright notices. This file is informational and does not replace any component's full license text.
+
+## Swift Package Dependencies
+
+- **PhoneNumberKit** — MIT License (<https://github.com/marmelroy/PhoneNumberKit>), incorporating phone numbering metadata derived from Google's **libphonenumber** (Apache License 2.0, <https://github.com/google/libphonenumber>).
+- **Awesome** — MIT License (<https://github.com/LiveUI/Awesome>).

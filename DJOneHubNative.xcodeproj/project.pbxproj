@@ -19,6 +19,7 @@
 		3E51432F992FAE90E7B22EAC /* CallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA0FD79E2C7A94E21F41399C /* CallView.swift */; };
 		3F6C769CD04308BE9CA17D4E /* RoutingModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA4E2ADFBEE34D33B207BBA4 /* RoutingModels.swift */; };
 		54258D3AB4EA79D64B9769B3 /* AIIntegrationView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B68BDF48EC6B8FF5E91BA86 /* AIIntegrationView.swift */; };
+		5A4CDE81C87B34F3789C1E78 /* PhoneNumberKit in Frameworks */ = {isa = PBXBuildFile; productRef = 90C1646A0E04B6462F0C3667 /* PhoneNumberKit */; };
 		60159F5217ABF610D1D9B6B9 /* ESIMView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2726B5DD5C2CB2DB372DDF46 /* ESIMView.swift */; };
 		6CBBAFE572724327D9CC7ED5 /* ESIMQRCode.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0747434AEA6A6C68C4D3FA4 /* ESIMQRCode.swift */; };
 		7132C6870A22C6E7C3CD0A9D /* SMSView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FE8CEA7FD366A18D63D79BB /* SMSView.swift */; };
@@ -27,6 +28,7 @@
 		84F1E167D8AD5C0CFFD5A7A0 /* CallHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68E8A0F8DB72294EB7FB5DE2 /* CallHistoryView.swift */; };
 		86A4EF195190FD8DB8452843 /* AudioBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C06A5E003D640BB7E8549F26 /* AudioBridge.swift */; };
 		940297E0B42B99F40BD46819 /* ESIMStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = AF5F128388C4D104CFA45E4B /* ESIMStore.swift */; };
+		97446FCBD6B8BA4692D8607E /* PhoneNumberFormatter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A38A9EAE13DE24BAE3790E28 /* PhoneNumberFormatter.swift */; };
 		99224F4A92EAC2935F0AFECD /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 4A0F2EAECE7CE7153C43A13C /* Assets.xcassets */; };
 		A122D9632A78D37E4E440DBE /* Ringtone.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7B63FD8D7D1B1D51D06D23BD /* Ringtone.swift */; };
 		C54A1D5773A5E4D223CB08B0 /* HomeView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC11388FA67B835A55D6B961 /* HomeView.swift */; };
@@ -56,6 +58,7 @@
 		7B63FD8D7D1B1D51D06D23BD /* Ringtone.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Ringtone.swift; sourceTree = "<group>"; };
 		8F658F8040ABB05665E2861A /* UnixSocketURLProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnixSocketURLProtocol.swift; sourceTree = "<group>"; };
 		9F1FA2273E18ABDD5B1D1B7C /* DJOneHub.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = DJOneHub.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A38A9EAE13DE24BAE3790E28 /* PhoneNumberFormatter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhoneNumberFormatter.swift; sourceTree = "<group>"; };
 		AA4E2ADFBEE34D33B207BBA4 /* RoutingModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutingModels.swift; sourceTree = "<group>"; };
 		AF5F128388C4D104CFA45E4B /* ESIMStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESIMStore.swift; sourceTree = "<group>"; };
 		B0747434AEA6A6C68C4D3FA4 /* ESIMQRCode.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ESIMQRCode.swift; sourceTree = "<group>"; };
@@ -84,6 +87,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				3B9EFAA1F7819AB214C13037 /* Awesome in Frameworks */,
+				5A4CDE81C87B34F3789C1E78 /* PhoneNumberKit in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -123,6 +127,7 @@
 				F2E57514CD06B3BE5E853F33 /* IncomingCallCard.swift */,
 				2ADF4F5CB5DF476DA82A150E /* LocalBackendAuthentication.swift */,
 				C84FC7D3D21A21CC374D0541 /* Models.swift */,
+				A38A9EAE13DE24BAE3790E28 /* PhoneNumberFormatter.swift */,
 				7B63FD8D7D1B1D51D06D23BD /* Ringtone.swift */,
 				AA4E2ADFBEE34D33B207BBA4 /* RoutingModels.swift */,
 				C1A480439FB5558538B8B6E0 /* RoutingStore.swift */,
@@ -196,6 +201,7 @@
 			name = DJOneHubNative;
 			packageProductDependencies = (
 				7030065311E07B566AFA804E /* Awesome */,
+				90C1646A0E04B6462F0C3667 /* PhoneNumberKit */,
 			);
 			productName = DJOneHubNative;
 			productReference = 9F1FA2273E18ABDD5B1D1B7C /* DJOneHub.app */;
@@ -208,7 +214,7 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = YES;
-				LastUpgradeCheck = 1430;
+				LastUpgradeCheck = 1600;
 				TargetAttributes = {
 					9C2BA06E8BC8022EFF054646 = {
 						ProvisioningStyle = Manual;
@@ -226,6 +232,7 @@
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
 				22509546B695D6D91085F8CD /* XCRemoteSwiftPackageReference "Awesome" */,
+				B7218A88E970BED6BC35FBFA /* XCRemoteSwiftPackageReference "PhoneNumberKit" */,
 			);
 			preferredProjectObjectVersion = 77;
 			productRefGroup = A82E1B692B5F694FE3118B0D /* Products */;
@@ -298,6 +305,7 @@
 				19688E1CE9B8EC8D2F96AC37 /* IncomingCallCard.swift in Sources */,
 				0E85818D4C6D39944E1FF21C /* LocalBackendAuthentication.swift in Sources */,
 				C856F18A2C9A8B48080E46E6 /* Models.swift in Sources */,
+				97446FCBD6B8BA4692D8607E /* PhoneNumberFormatter.swift in Sources */,
 				A122D9632A78D37E4E440DBE /* Ringtone.swift in Sources */,
 				3F6C769CD04308BE9CA17D4E /* RoutingModels.swift in Sources */,
 				D3238E4E67EDAA6BCCA830B5 /* RoutingStore.swift in Sources */,
@@ -364,7 +372,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.1.6;
+				MARKETING_VERSION = 1.1.7;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -452,7 +460,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 13.0;
-				MARKETING_VERSION = 1.1.6;
+				MARKETING_VERSION = 1.1.7;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -515,6 +523,14 @@
 				minimumVersion = 2.0.0;
 			};
 		};
+		B7218A88E970BED6BC35FBFA /* XCRemoteSwiftPackageReference "PhoneNumberKit" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/marmelroy/PhoneNumberKit";
+			requirement = {
+				kind = upToNextMajorVersion;
+				minimumVersion = 4.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -522,6 +538,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 22509546B695D6D91085F8CD /* XCRemoteSwiftPackageReference "Awesome" */;
 			productName = Awesome;
+		};
+		90C1646A0E04B6462F0C3667 /* PhoneNumberKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = B7218A88E970BED6BC35FBFA /* XCRemoteSwiftPackageReference "PhoneNumberKit" */;
+			productName = PhoneNumberKit;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

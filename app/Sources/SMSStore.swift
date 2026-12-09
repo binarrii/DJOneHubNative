@@ -19,20 +19,34 @@ final class SMSStore: ObservableObject {
     @Published var viewingSMS = false
     /// 点击通知后要打开的会话号码（由短信页消费后清空）
     @Published var pendingOpenSender: String?
+    /// 尚未在对应会话中查看的接收短信 ID（持久化到 UserDefaults）
+    @Published private(set) var unreadIDs = Set<String>()
+    /// 当前打开会话中用于展示“未读分隔线”的短信 ID 集合（仅内存态，切走会话或关窗后清空）
+    @Published private(set) var displayedUnreadIDs = Set<String>()
+    /// 当前“未读分隔线”所属的会话键
+    @Published private(set) var displayedUnreadPhone: String?
+    /// 当前短信页选中的会话键
+    private(set) var activeConversationPhone: String?
 
     /// 新短信通知开关（默认开启，持久化到 UserDefaults）
     @Published var notificationsEnabled: Bool {
         didSet {
-            UserDefaults.standard.set(notificationsEnabled, forKey: Self.enabledKey)
+            defaults.set(notificationsEnabled, forKey: Self.enabledKey)
         }
     }
+
+    /// 测试或外部可注入主窗口可见活跃判定；生产环境默认检测 App 与主窗口状态
+    var isMainWindowActiveProvider: (() -> Bool)?
 
     private static let enabledKey = "smsNotificationsEnabled"
     private static let seenKey = "smsSeenIDs"
     private static let seenSeededKey = "smsSeenIDsSeeded"
+    private static let unreadKey = "smsUnreadIDs"
+    private static let maxTrackedIDs = 2_000
 
     private let backend: BackendProcess
     private let attentionStore: AttentionStore
+    private let defaults: UserDefaults
     private var timer: Timer?
     private var refreshInFlight = false
     private var cancellables = Set<AnyCancellable>()
@@ -40,19 +54,31 @@ final class SMSStore: ObservableObject {
     private var didSeed = false
     private var seenIDs = Set<String>()
     private var seenOrder: [String] = []
+    private var unreadOrder: [String] = []
+    /// 当前展示的未读批次是否已被用户交互或切出过前台；若为 true，后续新短信将把分隔线推进到新批次起点
+    private var displayedBatchInteracted = false
+    /// 用户在当前会话内手动点击“标为未读”后，暂缓自动消掉未读状态，直到离开该会话后再进入
+    private var manualUnreadHoldPhone: String?
     /// 防止并发重复弹出授权框
     private var authRequestInFlight = false
 
-    init(backend: BackendProcess, attentionStore: AttentionStore) {
+    init(
+        backend: BackendProcess,
+        attentionStore: AttentionStore,
+        defaults: UserDefaults = .standard
+    ) {
         self.backend = backend
         self.attentionStore = attentionStore
-        if UserDefaults.standard.object(forKey: Self.enabledKey) == nil {
-            UserDefaults.standard.set(true, forKey: Self.enabledKey)
+        self.defaults = defaults
+        if defaults.object(forKey: Self.enabledKey) == nil {
+            defaults.set(true, forKey: Self.enabledKey)
         }
-        notificationsEnabled = UserDefaults.standard.bool(forKey: Self.enabledKey)
-        seenOrder = UserDefaults.standard.stringArray(forKey: Self.seenKey) ?? []
+        notificationsEnabled = defaults.bool(forKey: Self.enabledKey)
+        seenOrder = defaults.stringArray(forKey: Self.seenKey) ?? []
         seenIDs = Set(seenOrder)
-        didSeed = UserDefaults.standard.bool(forKey: Self.seenSeededKey)
+        unreadOrder = defaults.stringArray(forKey: Self.unreadKey) ?? []
+        unreadIDs = Set(unreadOrder)
+        didSeed = defaults.bool(forKey: Self.seenSeededKey)
             || !seenOrder.isEmpty
 
         backend.$state
@@ -107,6 +133,7 @@ final class SMSStore: ObservableObject {
                 busy = false
                 await handleNewMessages(list)
                 items = list
+                acknowledgeActiveConversationIfNeeded()
             } catch {
                 busy = false
                 lastError = error.localizedDescription
@@ -139,24 +166,57 @@ final class SMSStore: ObservableObject {
         }
     }
 
-    private func handleNewMessages(_ list: [SMSItem]) async {
+    /// 同步处理新拉取的接收短信，返回本次新发现的接收短信（按时间正序）
+    @discardableResult
+    func processIncomingMessages(_ list: [SMSItem]) -> [SMSItem] {
         let incoming = list.filter { !$0.isOutgoing }
         let currentIDs = Set(incoming.map(\.id))
-        let newOnes = didSeed ? incoming.filter { !seenIDs.contains($0.id) } : []
+        let newOnes = didSeed
+            ? incoming.filter { !seenIDs.contains($0.id) }.sorted(by: { $0.timestamp < $1.timestamp })
+            : []
         markSeen(currentIDs)
         if !didSeed {
             didSeed = true
-            UserDefaults.standard.set(true, forKey: Self.seenSeededKey)
-            return
+            defaults.set(true, forKey: Self.seenSeededKey)
+            return []
         }
+        guard !newOnes.isEmpty else { return [] }
+
+        var newlyUnreadIDs: [String] = []
+        for item in newOnes {
+            let phone = item.conversationKey
+            if isActivelyReading(phone: phone), manualUnreadHoldPhone != phone {
+                if displayedUnreadPhone != phone || displayedBatchInteracted || displayedUnreadIDs.isEmpty {
+                    displayedUnreadPhone = phone
+                    displayedUnreadIDs = [item.id]
+                    displayedBatchInteracted = false
+                } else {
+                    displayedUnreadIDs.insert(item.id)
+                }
+            } else {
+                newlyUnreadIDs.append(item.id)
+                if displayedUnreadPhone == phone, displayedBatchInteracted {
+                    displayedUnreadIDs.removeAll()
+                    displayedBatchInteracted = false
+                }
+            }
+        }
+        if !newlyUnreadIDs.isEmpty {
+            insertUnread(newlyUnreadIDs)
+        }
+        return newOnes
+    }
+
+    private func handleNewMessages(_ list: [SMSItem]) async {
+        let newOnes = processIncomingMessages(list)
         guard !newOnes.isEmpty else { return }
-        let isVisible = viewingSMS && NSApp.isActive
+        let isVisible = viewingSMS && isMainWindowVisibleAndActive
         attentionStore.recordIncomingSMS(count: newOnes.count, isVisible: isVisible)
         // 正在短信页查看时无需再弹通知（App 在前台）
         guard !isVisible, notificationsEnabled else { return }
         // 未授权时请求授权（首次收到短信时弹出系统授权框）
         guard await ensureAuthorization() else { return }
-        for item in newOnes.sorted(by: { $0.timestamp < $1.timestamp }) {
+        for item in newOnes {
             postNotification(for: item)
         }
     }
@@ -167,14 +227,221 @@ final class SMSStore: ObservableObject {
             seenOrder.append(id)
         }
         // 只保留最近 2000 条记录，避免无限增长
-        if seenOrder.count > 2000 {
-            let overflow = seenOrder.count - 2000
+        if seenOrder.count > Self.maxTrackedIDs {
+            let overflow = seenOrder.count - Self.maxTrackedIDs
             for id in seenOrder.prefix(overflow) {
                 seenIDs.remove(id)
             }
             seenOrder.removeFirst(overflow)
         }
-        UserDefaults.standard.set(Array(seenOrder), forKey: Self.seenKey)
+        defaults.set(Array(seenOrder), forKey: Self.seenKey)
+    }
+
+    // MARK: - 未读状态与会话分隔线
+
+    private var isMainWindowVisibleAndActive: Bool {
+        if let isMainWindowActiveProvider {
+            return isMainWindowActiveProvider()
+        }
+        guard NSApp.isActive else { return false }
+        if let keyWindow = NSApp.keyWindow {
+            if keyWindow is NSPanel && keyWindow.sheetParent == nil {
+                return false
+            }
+            return keyWindow.isVisible && !keyWindow.isMiniaturized
+        }
+        return NSApp.windows.contains { window in
+            !(window is NSPanel) && window.parent == nil && window.isVisible && !window.isMiniaturized
+        }
+    }
+
+    private func isActivelyReading(phone: String) -> Bool {
+        viewingSMS && activeConversationPhone == phone && isMainWindowVisibleAndActive
+    }
+
+    func unreadCount(for phone: String) -> Int {
+        guard !unreadIDs.isEmpty else { return 0 }
+        return items.reduce(into: 0) { count, item in
+            if !item.isOutgoing, item.conversationKey == phone, unreadIDs.contains(item.id) {
+                count += 1
+            }
+        }
+    }
+
+    func effectiveUnreadIDs(for phone: String) -> Set<String> {
+        let pending = Set(
+            items.compactMap { item -> String? in
+                guard !item.isOutgoing, item.conversationKey == phone, unreadIDs.contains(item.id) else {
+                    return nil
+                }
+                return item.id
+            }
+        )
+        if !pending.isEmpty {
+            if displayedUnreadPhone == phone && !displayedBatchInteracted {
+                return pending.union(displayedUnreadIDs)
+            }
+            return pending
+        }
+        guard displayedUnreadPhone == phone else { return [] }
+        return displayedUnreadIDs
+    }
+
+    func setActiveConversation(_ phone: String?) {
+        if activeConversationPhone != phone {
+            if manualUnreadHoldPhone != nil, manualUnreadHoldPhone != phone {
+                manualUnreadHoldPhone = nil
+            }
+            displayedUnreadPhone = nil
+            displayedUnreadIDs.removeAll()
+            displayedBatchInteracted = false
+            activeConversationPhone = phone
+        }
+        acknowledgeActiveConversationIfNeeded()
+    }
+
+    func acknowledgeActiveConversationIfNeeded() {
+        guard let phone = activeConversationPhone,
+              isActivelyReading(phone: phone),
+              manualUnreadHoldPhone != phone else { return }
+        let pendingIDs = Set(
+            items.compactMap { item -> String? in
+                guard !item.isOutgoing, item.conversationKey == phone, unreadIDs.contains(item.id) else {
+                    return nil
+                }
+                return item.id
+            }
+        )
+        guard !pendingIDs.isEmpty else { return }
+        if displayedUnreadPhone == phone && !displayedBatchInteracted {
+            displayedUnreadIDs.formUnion(pendingIDs)
+        } else {
+            displayedUnreadPhone = phone
+            displayedUnreadIDs = pendingIDs
+            displayedBatchInteracted = false
+        }
+        removeUnread(pendingIDs)
+    }
+
+    func handleSMSViewAppeared(selectedPhone: String?) {
+        viewingSMS = true
+        setActiveConversation(selectedPhone)
+    }
+
+    func handleSMSViewDisappeared() {
+        viewingSMS = false
+        manualUnreadHoldPhone = nil
+        displayedUnreadPhone = nil
+        displayedUnreadIDs.removeAll()
+        displayedBatchInteracted = false
+    }
+
+    func handleAppDidBecomeActive() {
+        acknowledgeActiveConversationIfNeeded()
+    }
+
+    func handleAppDidResignActive() {
+        manualUnreadHoldPhone = nil
+        if displayedUnreadPhone != nil && !displayedUnreadIDs.isEmpty {
+            displayedBatchInteracted = true
+        }
+    }
+
+    func handleMainWindowHidden() {
+        manualUnreadHoldPhone = nil
+        displayedUnreadPhone = nil
+        displayedUnreadIDs.removeAll()
+        displayedBatchInteracted = false
+    }
+
+    func noteDisplayedUnreadInteracted(for phone: String) {
+        guard displayedUnreadPhone == phone, !displayedUnreadIDs.isEmpty else { return }
+        displayedBatchInteracted = true
+    }
+
+    func markConversationRead(_ phone: String, clearDisplayedDivider: Bool = false) {
+        let ids = Set(
+            items.lazy
+                .filter { !$0.isOutgoing && $0.conversationKey == phone }
+                .map(\.id)
+        )
+        removeUnread(ids)
+        if manualUnreadHoldPhone == phone {
+            manualUnreadHoldPhone = nil
+        }
+        if clearDisplayedDivider, displayedUnreadPhone == phone {
+            displayedUnreadPhone = nil
+            displayedUnreadIDs.removeAll()
+            displayedBatchInteracted = false
+        }
+    }
+
+    func markUnread(from anchor: SMSItem, in conversationMessages: [SMSItem], phone: String) {
+        guard !anchor.isOutgoing else { return }
+        let targetMessages: [SMSItem]
+        if let anchorIndex = conversationMessages.firstIndex(where: { $0.id == anchor.id }) {
+            let earlierIDs = Set(conversationMessages[..<anchorIndex].map(\.id))
+            removeUnread(earlierIDs)
+            targetMessages = Array(conversationMessages[anchorIndex...]).filter { !$0.isOutgoing }
+        } else {
+            targetMessages = [anchor]
+        }
+        let ids = targetMessages.map(\.id)
+        guard !ids.isEmpty else { return }
+        insertUnread(ids)
+        if activeConversationPhone == phone {
+            manualUnreadHoldPhone = phone
+            displayedUnreadPhone = phone
+            displayedUnreadIDs = Set(ids)
+            displayedBatchInteracted = false
+        }
+    }
+
+    func clearAllUnread() {
+        unreadIDs.removeAll()
+        unreadOrder.removeAll()
+        defaults.removeObject(forKey: Self.unreadKey)
+        manualUnreadHoldPhone = nil
+        displayedUnreadPhone = nil
+        displayedUnreadIDs.removeAll()
+        displayedBatchInteracted = false
+    }
+
+    func removeTrackedMessageIDs(_ ids: Set<String>) {
+        guard !ids.isEmpty else { return }
+        removeUnread(ids)
+        displayedUnreadIDs.subtract(ids)
+        if displayedUnreadIDs.isEmpty {
+            displayedUnreadPhone = nil
+            displayedBatchInteracted = false
+        }
+    }
+
+    private func insertUnread(_ ids: [String]) {
+        var changed = false
+        for id in ids where !unreadIDs.contains(id) {
+            unreadIDs.insert(id)
+            unreadOrder.append(id)
+            changed = true
+        }
+        if unreadOrder.count > Self.maxTrackedIDs {
+            let overflow = unreadOrder.count - Self.maxTrackedIDs
+            for id in unreadOrder.prefix(overflow) {
+                unreadIDs.remove(id)
+            }
+            unreadOrder.removeFirst(overflow)
+            changed = true
+        }
+        if changed {
+            defaults.set(unreadOrder, forKey: Self.unreadKey)
+        }
+    }
+
+    private func removeUnread(_ ids: Set<String>) {
+        guard !ids.isEmpty, !unreadIDs.isDisjoint(with: ids) else { return }
+        unreadIDs.subtract(ids)
+        unreadOrder.removeAll { ids.contains($0) }
+        defaults.set(unreadOrder, forKey: Self.unreadKey)
     }
 
     private func postNotification(for item: SMSItem) {
@@ -223,6 +490,7 @@ final class SMSStore: ObservableObject {
             body: request)
         if result.deleted {
             items.removeAll { $0.id == item.id }
+            removeTrackedMessageIDs([item.id])
         }
         return result.deleted
     }
@@ -234,9 +502,15 @@ final class SMSStore: ObservableObject {
             "api/sms/delete-sender",
             body: SMSDeleteSenderRequest(sender: trimmed))
         if result.deletedCount > 0 {
+            let removedIDs = Set(
+                items.lazy
+                    .filter { $0.sender?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed }
+                    .map(\.id)
+            )
             items.removeAll {
                 $0.sender?.trimmingCharacters(in: .whitespacesAndNewlines) == trimmed
             }
+            removeTrackedMessageIDs(removedIDs)
         }
         return result.deletedCount
     }

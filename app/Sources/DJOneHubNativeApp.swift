@@ -572,6 +572,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     /// 关闭窗口（红色按钮）时隐藏到后台，应用继续运行
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender.orderOut(nil)
+        SMSStore.shared.handleMainWindowHidden()
         return false
     }
 
