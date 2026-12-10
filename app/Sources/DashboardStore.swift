@@ -57,6 +57,14 @@ final class DashboardStore: ObservableObject {
     @Published var usbnetEnabled = false
     @Published var usbnetLoaded = false
     @Published var busy = false
+
+    // 模块网卡 IPv6 开关。读取要跑 networksetup，不放进 2 秒轮询。
+    @Published var moduleIPv6: ModuleIPv6Status?
+    @Published var moduleIPv6Loaded = false
+    @Published var moduleIPv6Busy = false
+    @Published private(set) var moduleIPv6Loading = false
+    @Published var moduleIPv6Error: String?
+
     @Published private(set) var networkRecovering = false
     @Published private(set) var networkRecoveryMessage: String?
 
@@ -114,6 +122,8 @@ final class DashboardStore: ObservableObject {
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var networkRecoveryTask: Task<Void, Never>?
+    private var lastObservedTrafficKey: String?
+    private var moduleIPv6DelayedRefreshTask: Task<Void, Never>?
     private var lastAutomaticNetworkRecoveryAt: Date?
     private var audioActivationTask: Task<Void, Never>?
     private var audioActivationID: UUID?
@@ -139,6 +149,7 @@ final class DashboardStore: ObservableObject {
                     self.startPolling()
                     self.loadUSBStatus()
                     self.loadServices()
+                    self.loadModuleIPv6()
                     self.syncSMSAdopt()
                     self.pollCallModeStatus()
                     self.loadCallHistory()
@@ -164,6 +175,14 @@ final class DashboardStore: ObservableObject {
         statusStale = false
         usbnetEnabled = false
         usbnetLoaded = false
+        moduleIPv6DelayedRefreshTask?.cancel()
+        moduleIPv6DelayedRefreshTask = nil
+        lastObservedTrafficKey = nil
+        moduleIPv6 = nil
+        moduleIPv6Loaded = false
+        moduleIPv6Busy = false
+        moduleIPv6Loading = false
+        moduleIPv6Error = nil
         toast = nil
         callModeStatus = nil
         callModeActionInFlight = false
@@ -221,6 +240,12 @@ final class DashboardStore: ObservableObject {
                 health = h
                 status = s
                 traffic = t
+                let trafficKey = "\(t.available):\(t.interface ?? "")"
+                if let prev = lastObservedTrafficKey, prev != trafficKey {
+                    loadModuleIPv6()
+                    loadServices()
+                }
+                lastObservedTrafficKey = trafficKey
                 lastUpdated = Date()
                 statusStale = false
             } catch {
@@ -259,8 +284,9 @@ final class DashboardStore: ObservableObject {
                 busy = false
                 try? await Task.sleep(nanoseconds: 3_000_000_000)
                 loadUSBStatus()
-                // 模式切换后模块 USB 重新枚举，刷新服务列表以识别模块网卡
+                // 模式切换后模块 USB 重新枚举，刷新服务列表与模块 IPv6 状态
                 loadServices()
+                loadModuleIPv6()
             } catch {
                 busy = false
                 loadUSBStatus()
@@ -278,8 +304,75 @@ final class DashboardStore: ObservableObject {
                 busy = false
                 try? await Task.sleep(nanoseconds: 5_000_000_000)
                 loadUSBStatus()
+                loadServices()
+                loadModuleIPv6()
             } catch {
                 busy = false
+            }
+        }
+    }
+
+    // MARK: - 模块网卡 IPv6
+
+    func loadModuleIPv6() {
+        guard case .running = backend.state else { return }
+        guard !moduleIPv6Busy, !moduleIPv6Loading else { return }
+        moduleIPv6Loading = true
+        Task {
+            defer { moduleIPv6Loading = false }
+            do {
+                let status: ModuleIPv6Status = try await APIClient().get("api/module/ipv6")
+                guard !moduleIPv6Busy, case .running = backend.state else { return }
+                moduleIPv6 = status
+                moduleIPv6Loaded = true
+                moduleIPv6Error = status.error
+            } catch {
+                guard !moduleIPv6Busy, case .running = backend.state else { return }
+                moduleIPv6Loaded = true
+                moduleIPv6Error = error.localizedDescription
+            }
+        }
+    }
+
+    /// 切换模块网卡 IPv6。会弹一次管理员授权（networksetup 需要 root）。
+    func setModuleIPv6(enabled: Bool) {
+        guard !moduleIPv6Busy else { return }
+        moduleIPv6DelayedRefreshTask?.cancel()
+        moduleIPv6DelayedRefreshTask = nil
+        moduleIPv6Busy = true
+        moduleIPv6Error = nil
+        Task {
+            var succeeded = false
+            do {
+                let result: ModuleIPv6SetResult = try await APIClient(timeoutInterval: 180).send(
+                    "api/module/ipv6", body: ModuleIPv6Request(enabled: enabled))
+                succeeded = true
+                let restored = result.orderRestored == true
+                let message: String
+                if enabled {
+                    message = restored ? "已开启模块 IPv6，网络服务顺序已自动恢复" : "已开启模块 IPv6"
+                } else if restored {
+                    message = "已关闭模块 IPv6，网络服务顺序已自动恢复"
+                } else {
+                    message = "已关闭模块 IPv6，IPv6 流量不再走 4G"
+                }
+                showToast(message: message, isSuccess: true, title: "模块 IPv6")
+            } catch {
+                moduleIPv6Error = error.localizedDescription
+                let toastMessage = error.localizedDescription == "已取消管理员授权"
+                    ? "已取消管理员授权"
+                    : "切换失败：\(error.localizedDescription)"
+                showToast(message: toastMessage, isSuccess: false, title: "模块 IPv6")
+            }
+            moduleIPv6Busy = false
+            loadModuleIPv6()
+            loadServices()
+            if enabled && succeeded {
+                moduleIPv6DelayedRefreshTask = Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 2_000_000_000)
+                    guard !Task.isCancelled, let self else { return }
+                    self.loadModuleIPv6()
+                }
             }
         }
     }
@@ -411,6 +504,7 @@ final class DashboardStore: ObservableObject {
                     if sample.available {
                         loadUSBStatus()
                         loadServices()
+                        loadModuleIPv6()
                         refresh()
                         showToast(message: trigger.successMessage, isSuccess: true, title: "4G 网络")
                         return

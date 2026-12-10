@@ -213,6 +213,59 @@ func TestCLISMSListHidesContentUntilExactIDRead(t *testing.T) {
 	}
 }
 
+func TestAgentAccessModuleIPv6Scopes(t *testing.T) {
+	configPath := filepath.Join(t.TempDir(), "cli-access.json")
+	token := "0123456789abcdef0123456789abcdef0123456789abcdef"
+	t.Setenv(appTokenEnvironment, "native-app-test-token-0123456789")
+	t.Setenv(cliConfigEnvironment, configPath)
+
+	handler := (&app{}).agentAccessMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"actor": principalFromRequest(r).Kind})
+	}))
+
+	perform := func(scopes []string, method, path string) *httptest.ResponseRecorder {
+		writeTestCLIConfig(t, configPath, 0o600, cliAccessConfig{
+			Version: 1,
+			Enabled: true,
+			Token:   token,
+			Scopes:  scopes,
+		})
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+
+	resp := perform([]string{"device.read"}, http.MethodGet, "/api/module/ipv6")
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("GET with device.read status=%d body=%s, want 403", resp.Code, resp.Body.String())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil || payload["required_scope"] != "network.read" {
+		t.Fatalf("GET with device.read unexpected payload: %s", resp.Body.String())
+	}
+
+	resp = perform([]string{"network.read"}, http.MethodGet, "/api/module/ipv6")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("GET with network.read status=%d body=%s, want 200", resp.Code, resp.Body.String())
+	}
+
+	resp = perform([]string{"network.read"}, http.MethodPost, "/api/module/ipv6")
+	if resp.Code != http.StatusForbidden {
+		t.Fatalf("POST with network.read status=%d body=%s, want 403", resp.Code, resp.Body.String())
+	}
+	payload = nil
+	if err := json.Unmarshal(resp.Body.Bytes(), &payload); err != nil || payload["required_scope"] != "network.control" {
+		t.Fatalf("POST with network.read unexpected payload: %s", resp.Body.String())
+	}
+
+	resp = perform([]string{"network.control"}, http.MethodPost, "/api/module/ipv6")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("POST with network.control status=%d body=%s, want 200", resp.Code, resp.Body.String())
+	}
+}
+
 func writeTestCLIConfig(t *testing.T, path string, mode os.FileMode, config cliAccessConfig) {
 	t.Helper()
 	data, err := json.Marshal(config)

@@ -117,6 +117,9 @@ struct HomeView: View {
         .animation(.easeInOut(duration: 0.25), value: store.toast)
         .onAppear {
             store.loadServices()
+            if !store.moduleIPv6Loaded {
+                store.loadModuleIPv6()
+            }
             autoLaunchEnabled = AutoLaunch.isEnabled
         }
         .onReceive(NotificationCenter.default.publisher(for: AutoLaunch.didChangeNotification)) { _ in
@@ -418,11 +421,128 @@ struct HomeView: View {
                 }
                 .padding(.vertical, 12)
             }
+            Divider()
+            moduleIPv6Section
         }
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(RoundedRectangle(cornerRadius: 10).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(Color(nsColor: .separatorColor), lineWidth: 1))
+    }
+
+    private var moduleIPv6Section: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if !store.moduleIPv6Loaded {
+                HStack(spacing: 8) {
+                    Text("模块 IPv6").font(.callout)
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Text("读取中…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if let ipv6Status = store.moduleIPv6, ipv6Status.available {
+                HStack(spacing: 8) {
+                    Image(systemName: ipv6Status.enabled ? "network" : "network.slash")
+                        .font(.callout)
+                        .foregroundStyle(ipv6Status.enabled ? Color.orange : Color.secondary)
+                        .accessibilityHidden(true)
+                    Text("模块 IPv6").font(.callout)
+                    Text(moduleIPv6Summary(ipv6Status))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    moduleIPv6RefreshControl
+                    Toggle("", isOn: Binding(
+                        get: { ipv6Status.enabled },
+                        set: { store.setModuleIPv6(enabled: $0) }
+                    ))
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .accessibilityLabel("模块 IPv6")
+                    .disabled(store.moduleIPv6Busy || store.networkRecovering)
+                }
+                Text(moduleIPv6Hint(ipv6Status))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let error = store.moduleIPv6Error, !error.isEmpty {
+                    moduleIPv6ErrorRow(error)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("模块 IPv6").font(.callout)
+                    Spacer()
+                    moduleIPv6RefreshControl
+                }
+                if store.moduleIPv6 == nil {
+                    moduleIPv6ErrorRow(store.moduleIPv6Error ?? "读取模块 IPv6 状态失败。")
+                } else {
+                    Text(store.moduleIPv6?.error ?? "未识别到模块网卡（模块未连接或已关闭 USB 网卡）。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var moduleIPv6RefreshControl: some View {
+        if store.moduleIPv6Busy || store.moduleIPv6Loading {
+            ProgressView().controlSize(.small)
+        } else {
+            Button {
+                store.loadModuleIPv6()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .help("刷新模块 IPv6 状态")
+            .accessibilityLabel("刷新模块 IPv6 状态")
+        }
+    }
+
+    private func moduleIPv6Summary(_ ipv6Status: ModuleIPv6Status) -> String {
+        let state = ipv6Status.state?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if ipv6Status.enabled {
+            if !state.isEmpty {
+                return "已开启（\(state) · 全局地址 \(ipv6Status.addressCount) 个）"
+            }
+            return "已开启（全局地址 \(ipv6Status.addressCount) 个）"
+        }
+        if !state.isEmpty, state.lowercased() != "off", state != "关闭" {
+            return "已关闭（\(state)）"
+        }
+        return "已关闭"
+    }
+
+    private func moduleIPv6Hint(_ ipv6Status: ModuleIPv6Status) -> String {
+        if ipv6Status.enabled {
+            if ipv6Status.addressCount > 0 {
+                return "模块网卡已获公网 IPv6，若 Wi-Fi 无 IPv6 则部分应用可能走 4G；关闭后回落 IPv4（切换需管理员授权）。"
+            }
+            return "模块网卡已启用 IPv6，暂未检测到全局地址；若后续获取且 Wi-Fi 无 IPv6，部分应用可能走 4G（切换需管理员授权）。"
+        }
+        if ipv6Status.addressCount > 0 {
+            return "模块 IPv6 配置已关闭，但仍残留 \(ipv6Status.addressCount) 个全局地址，可稍后刷新确认（切换需管理员授权）。"
+        }
+        return "模块网卡不再持有公网 IPv6，流量将按系统默认网络走 IPv4（切换需管理员授权）。"
+    }
+
+    private func moduleIPv6ErrorRow(_ message: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 
     private func networkRecoveryRow(_ traffic: TrafficSnapshot) -> some View {
