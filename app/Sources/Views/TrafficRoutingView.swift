@@ -297,9 +297,12 @@ struct TrafficRoutingView: View {
         VStack(spacing: 8) {
             readinessRow(
                 title: "4G 模块",
-                value: module.map(routingModuleDescription) ?? "未检测到",
+                value: module.map(routingModuleDescription)
+                    ?? (store.usesModule
+                        ? "未检测到（分流规则使用了 4G 直连）"
+                        : "未检测到可用网卡（当前分流不使用 4G 直连，不影响启用）"),
                 icon: "antenna.radiowaves.left.and.right",
-                color: module == nil ? .red : .green)
+                color: module == nil ? (store.usesModule ? .red : .orange) : .green)
 
             if store.config.mode == .independent {
                 readinessRow(

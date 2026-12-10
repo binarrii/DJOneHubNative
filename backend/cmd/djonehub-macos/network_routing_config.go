@@ -416,9 +416,28 @@ func isBroadTUNCaptureDestination(destination string) bool {
 	return err == nil && prefix <= 8
 }
 
+// routingConfigUsesModule 判断当前分流配置是否依赖 4G 模块出口。
+// Clash 托管模式的唯一出口就是 4G 直连，必须依赖模块；
+// 独立模式只有默认出口或某条应用规则使用「4G 直连」时才依赖模块，
+// 仅用系统直连 / 本机 SOCKS 出口的配置在没有模块时也应能正常启用。
+func routingConfigUsesModule(config routingConfig) bool {
+	if config.Mode != routingModeIndependent {
+		return true
+	}
+	if config.DefaultAction == routingActionModuleDirect {
+		return true
+	}
+	for _, application := range config.Applications {
+		if application.Action == routingActionModuleDirect {
+			return true
+		}
+	}
+	return false
+}
+
 func buildIndependentCoreConfig(
 	config routingConfig,
-	module routingInterfaceInfo,
+	module *routingInterfaceInfo,
 	systemInterface string,
 	systemSOCKSBypassPatterns []string,
 ) ([]byte, error) {
@@ -426,8 +445,9 @@ func buildIndependentCoreConfig(
 	if err != nil {
 		return nil, err
 	}
+	usesModule := routingConfigUsesModule(config)
 	systemInterface = strings.TrimSpace(systemInterface)
-	if systemInterface == "" || systemInterface == module.Name {
+	if systemInterface == "" || (usesModule && module != nil && systemInterface == module.Name) {
 		return nil, errors.New("系统默认网络出口不可用")
 	}
 
@@ -457,7 +477,14 @@ func buildIndependentCoreConfig(
 
 	outbounds := []map[string]any{
 		{"type": "direct", "tag": "system-direct", "bind_interface": systemInterface},
-		buildModuleDirectOutbound(module),
+	}
+	if usesModule {
+		if module == nil {
+			return nil, errors.New("分流规则使用了 4G 直连，但没有可用的 4G 模块网卡")
+		}
+		// 4G 直连出站只在规则实际使用 4G 直连时生成：
+		// 仅使用系统直连 / 本机 SOCKS 的场景不需要模块网卡存在。
+		outbounds = append(outbounds, buildModuleDirectOutbound(*module))
 	}
 	if len(patternsByAction[routingActionSystemSOCKS]) > 0 || config.DefaultAction == routingActionSystemSOCKS {
 		socksOutbound := map[string]any{
@@ -502,6 +529,9 @@ func buildIndependentCoreConfig(
 	modulePatterns := patternsByAction[routingActionModuleDirect]
 	usesModuleDNS := config.DefaultAction == routingActionModuleDirect || len(modulePatterns) > 0
 	if usesModuleDNS {
+		if module == nil {
+			return nil, errors.New("分流规则使用了 4G 直连，但没有可用的 4G 模块网卡")
+		}
 		if net.ParseIP(module.IPv4Gateway).To4() == nil {
 			return nil, errors.New("模块网卡 IPv4 网关不可用，无法建立独立 DNS 出口")
 		}
