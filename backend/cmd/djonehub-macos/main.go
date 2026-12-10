@@ -146,6 +146,29 @@ type app struct {
 	callURCNumber   string
 	callURCAt       time.Time
 
+	// 后台通话状态轮询与短时快照缓存
+	callCacheMu      sync.Mutex
+	callCacheGen     uint64
+	callStateCached  callStateInfo
+	callStateValid   bool
+	callStateAt      time.Time
+	callPollInterval time.Duration
+	callCacheTTL     time.Duration
+
+	// 纯 VoLTE 待机 IMS 保活与测试可注入时钟/周期
+	imsKeepaliveMu            sync.Mutex
+	lastCallActivityAt        time.Time
+	lastIMSKeepaliveAt        time.Time
+	imsKeepaliveNow           func() time.Time
+	imsKeepaliveTickInterval  time.Duration
+	imsKeepaliveIdleThreshold time.Duration
+	imsKeepaliveToggleDelay   time.Duration
+	imsKeepaliveVerifyTimeout time.Duration
+	imsKeepaliveVerifyStep    time.Duration
+
+	// USB AT 状态查询分级缓存
+	usbATStatusCache usbATStatusCache
+
 	// 通话记录：当前会话 + 持久化归档
 	callLog       *callLog
 	callControlMu sync.Mutex
@@ -287,6 +310,7 @@ func main() {
 			if usbATErr != nil {
 				log.Printf("USB AT unavailable: %v", usbATErr)
 			} else {
+				usbATDevice.SetURCHandler(instance.handleUSBATURC)
 				instance.port = usbATDevice.Description()
 				instance.discoveryError = ""
 				defer usbATDevice.Close()
@@ -295,6 +319,8 @@ func main() {
 			}
 			log.Printf("modem discovery skipped: %v", err)
 			go instance.startSMSPoller(context.Background())
+			go instance.startCallPoller(context.Background())
+			go instance.startIMSKeepalive(context.Background())
 			instance.initSMSArchive()
 			serve(instance, listen)
 			return
@@ -821,6 +847,7 @@ func (a *app) observeUSBDeviceLocked(usbDevice *usbDeviceStatus) {
 			a.usbCurrentEnumID = ""
 			a.usbSawDetach = true
 			a.usbADBSafeAfter = time.Time{}
+			a.invalidateUSBATStatusCache()
 		}
 		return
 	}
@@ -830,6 +857,7 @@ func (a *app) observeUSBDeviceLocked(usbDevice *usbDeviceStatus) {
 		a.usbCurrentEnumID = enumID
 		a.usbSawDetach = false
 		a.usbADBSafeAfter = time.Now().Add(delay)
+		a.invalidateUSBATStatusCache()
 		log.Printf("call mode: observed new USB enumeration %s; holding ADB probes for %s until adbd settles", enumID, delay)
 		return
 	}
@@ -929,6 +957,7 @@ func (a *app) ensureUSBAT() error {
 		a.usbATMu.Unlock()
 		return err
 	}
+	dev.SetURCHandler(a.handleUSBATURC)
 	a.usbAT = dev
 	a.usbATBackoffUntil = time.Time{}
 	a.usbATBackoffErr = ""
@@ -990,6 +1019,8 @@ func (a *app) markUSBATDetached(reason string) {
 	}
 	a.resetModuleVoiceState()
 	a.invalidateAllMSISDNCache()
+	a.invalidateUSBATStatusCache()
+	a.invalidateCallStateCache()
 	if manager, _ := a.currentESIMManager(); manager != nil {
 		manager.NotifyModemReset()
 	}
@@ -1140,44 +1171,196 @@ func (a *app) currentUSBDevice() *usbDeviceStatus {
 	return usbDevice
 }
 
-func (a *app) usbATStatus() (modem.DeviceStatus, error) {
+func (a *app) runUSBATStatusCommand(command string, timeout time.Duration) (string, error) {
+	if a.atCommandHook != nil {
+		return a.atCommandHook(command, timeout)
+	}
 	u := a.currentUSBAT()
 	if u == nil {
+		return "", errors.New("USB AT device is not open")
+	}
+	return u.Command(command, timeout)
+}
+
+func (a *app) usbATStatus() (modem.DeviceStatus, error) {
+	if a.atCommandHook == nil && a.currentUSBAT() == nil {
 		return modem.DeviceStatus{}, errors.New("USB AT device is not open")
 	}
-	firmwareResp, _ := u.Command("ATI", 3*time.Second)
-	cpinResp, cpinErr := u.Command("AT+CPIN?", 3*time.Second)
-	csqResp, _ := u.Command("AT+CSQ", 3*time.Second)
-	ceregResp, _ := u.Command("AT+CEREG?", 3*time.Second)
-	cregResp, _ := u.Command("AT+CREG?", 3*time.Second)
-	_, _ = u.Command("AT+COPS=3,2", 3*time.Second)
-	copsResp, _ := u.Command("AT+COPS?", 3*time.Second)
-	qccidResp, _ := u.Command("AT+QCCID", 3*time.Second)
-	cimiResp, _ := u.Command("AT+CIMI", 3*time.Second)
-	gsnResp, _ := u.Command("AT+CGSN", 3*time.Second)
-	qnwinfoResp, _ := u.Command("AT+QNWINFO", 3*time.Second)
-	usbnetResp, _ := u.Command(`AT+QCFG="usbnet"`, 3*time.Second)
+	now := a.currentTime()
+	a.usbATMu.Lock()
+	enumID := a.usbCurrentEnumID
+	a.usbATMu.Unlock()
 
+	a.usbATStatusCache.mu.Lock()
+	if enumID != "" && a.usbATStatusCache.enumID != "" && a.usbATStatusCache.enumID != enumID {
+		a.usbATStatusCache.fullGen++
+		a.usbATStatusCache.usbnetGen++
+		a.usbATStatusCache.simGen++
+		a.usbATStatusCache.imsGen++
+		a.usbATStatusCache.firmwareLoaded = false
+		a.usbATStatusCache.firmware = ""
+		a.usbATStatusCache.imeiLoaded = false
+		a.usbATStatusCache.imei = ""
+		a.usbATStatusCache.copsFormatSet = false
+		a.usbATStatusCache.usbnetLoaded = false
+		a.usbATStatusCache.usbnetMode = -1
+		a.usbATStatusCache.simInsertedLast = false
+		a.usbATStatusCache.simInfoAt = time.Time{}
+		a.usbATStatusCache.iccid = ""
+		a.usbATStatusCache.imsi = ""
+		a.usbATStatusCache.imsStatusAt = time.Time{}
+		a.usbATStatusCache.imsStatus = 0
+		a.usbATStatusCache.imsCID = 0
+	}
+	if enumID != "" {
+		a.usbATStatusCache.enumID = enumID
+	}
+	fullGen := a.usbATStatusCache.fullGen
+	usbnetGen := a.usbATStatusCache.usbnetGen
+	simGen := a.usbATStatusCache.simGen
+	imsGen := a.usbATStatusCache.imsGen
+	needFirmware := !a.usbATStatusCache.firmwareLoaded
+	firmware := a.usbATStatusCache.firmware
+	needIMEI := !a.usbATStatusCache.imeiLoaded
+	imei := a.usbATStatusCache.imei
+	needCOPSFormat := !a.usbATStatusCache.copsFormatSet
+	needUSBNet := !a.usbATStatusCache.usbnetLoaded
+	usbnetMode := a.usbATStatusCache.usbnetMode
+	if !a.usbATStatusCache.usbnetLoaded {
+		usbnetMode = -1
+	}
+	prevSimInserted := a.usbATStatusCache.simInsertedLast
+	simInfoAt := a.usbATStatusCache.simInfoAt
+	iccid := a.usbATStatusCache.iccid
+	imsi := a.usbATStatusCache.imsi
+	imsStatusAt := a.usbATStatusCache.imsStatusAt
+	imsStatus := a.usbATStatusCache.imsStatus
+	imsCID := a.usbATStatusCache.imsCID
+	a.usbATStatusCache.mu.Unlock()
+
+	cpinResp, cpinErr := a.runUSBATStatusCommand("AT+CPIN?", 3*time.Second)
 	if cpinErr != nil {
 		return modem.DeviceStatus{}, cpinErr
 	}
+	simInserted := strings.Contains(strings.ToUpper(cpinResp), "READY")
 
-	regStatus := firstNonZeroRegistration(ceregResp, cregResp)
-	mode, duplex, band, channel := parseUSBATQNWInfo(qnwinfoResp)
-	usbnetMode := -1
-	if parsedMode, err := strconv.Atoi(parseUSBNetMode(usbnetResp)); err == nil {
-		usbnetMode = parsedMode
+	var firmwareUpdated, imeiUpdated, copsFormatUpdated, usbnetUpdated bool
+	if needFirmware {
+		if firmwareResp, err := a.runUSBATStatusCommand("ATI", 3*time.Second); err == nil {
+			if parsed := parseUSBATFirmware(firmwareResp); parsed != "" {
+				firmware = parsed
+				firmwareUpdated = true
+			}
+		}
 	}
+	if needIMEI {
+		if gsnResp, err := a.runUSBATStatusCommand("AT+CGSN", 3*time.Second); err == nil {
+			if parsed := parseUSBATIMEI(gsnResp); parsed != "" {
+				imei = parsed
+				imeiUpdated = true
+			}
+		}
+	}
+	if needCOPSFormat {
+		if resp, err := a.runUSBATStatusCommand("AT+COPS=3,2", 3*time.Second); a.callModeATCommandAccepted(resp, err) {
+			copsFormatUpdated = true
+		}
+	}
+	if needUSBNet {
+		if usbnetResp, err := a.runUSBATStatusCommand(`AT+QCFG="usbnet"`, 3*time.Second); err == nil {
+			if parsedMode, parseErr := strconv.Atoi(parseUSBNetMode(usbnetResp)); parseErr == nil {
+				usbnetMode = parsedMode
+				usbnetUpdated = true
+			}
+		}
+	}
+
+	csqResp, _ := a.runUSBATStatusCommand("AT+CSQ", 3*time.Second)
+	ceregResp, _ := a.runUSBATStatusCommand("AT+CEREG?", 3*time.Second)
+	regStatus := firstNonZeroRegistration(ceregResp)
+	if regStatus == 0 {
+		cregResp, _ := a.runUSBATStatusCommand("AT+CREG?", 3*time.Second)
+		regStatus = firstNonZeroRegistration(ceregResp, cregResp)
+	}
+	copsResp, _ := a.runUSBATStatusCommand("AT+COPS?", 3*time.Second)
+	qnwinfoResp, _ := a.runUSBATStatusCommand("AT+QNWINFO", 3*time.Second)
+
+	simInfoRefreshed := false
+	imsStatusRefreshed := false
+	if !simInserted {
+		iccid = ""
+		imsi = ""
+		imsStatus = 0
+		imsCID = 0
+	} else {
+		if !prevSimInserted || simInfoAt.IsZero() || now.Sub(simInfoAt) >= defaultUSBATSIMInfoCacheTTL || iccid == "" || imsi == "" {
+			qccidResp, _ := a.runUSBATStatusCommand("AT+QCCID", 3*time.Second)
+			cimiResp, _ := a.runUSBATStatusCommand("AT+CIMI", 3*time.Second)
+			iccid = parseUSBATPrefixed(qccidResp, "+QCCID:")
+			imsi = parseUSBATIMSI(cimiResp)
+			simInfoRefreshed = true
+		}
+		if !prevSimInserted || imsStatusAt.IsZero() || now.Sub(imsStatusAt) >= defaultUSBATIMSStatusCacheTTL {
+			imsStatus, imsCID = a.queryUSBATIMSStatus(imsCID)
+			imsStatusRefreshed = true
+		}
+	}
+
+	a.usbATStatusCache.mu.Lock()
+	if a.usbATStatusCache.fullGen == fullGen {
+		if firmwareUpdated {
+			a.usbATStatusCache.firmware = firmware
+			a.usbATStatusCache.firmwareLoaded = true
+		}
+		if imeiUpdated {
+			a.usbATStatusCache.imei = imei
+			a.usbATStatusCache.imeiLoaded = true
+		}
+		if copsFormatUpdated {
+			a.usbATStatusCache.copsFormatSet = true
+		}
+	}
+	if a.usbATStatusCache.usbnetGen == usbnetGen && usbnetUpdated {
+		a.usbATStatusCache.usbnetMode = usbnetMode
+		a.usbATStatusCache.usbnetLoaded = true
+	}
+	if a.usbATStatusCache.simGen == simGen {
+		a.usbATStatusCache.simInsertedLast = simInserted
+		if !simInserted {
+			a.usbATStatusCache.simInfoAt = time.Time{}
+			a.usbATStatusCache.iccid = ""
+			a.usbATStatusCache.imsi = ""
+		} else if simInfoRefreshed {
+			a.usbATStatusCache.iccid = iccid
+			a.usbATStatusCache.imsi = imsi
+			a.usbATStatusCache.simInfoAt = now
+		}
+	}
+	if a.usbATStatusCache.imsGen == imsGen {
+		if !simInserted {
+			a.usbATStatusCache.imsStatusAt = time.Time{}
+			a.usbATStatusCache.imsStatus = 0
+			a.usbATStatusCache.imsCID = 0
+		} else if imsStatusRefreshed {
+			a.usbATStatusCache.imsStatus = imsStatus
+			a.usbATStatusCache.imsStatusAt = now
+			a.usbATStatusCache.imsCID = imsCID
+		}
+	}
+	a.usbATStatusCache.mu.Unlock()
+
+	mode, duplex, band, channel := parseUSBATQNWInfo(qnwinfoResp)
 	status := modem.DeviceStatus{
-		IMEI:          parseUSBATIMEI(gsnResp),
-		Firmware:      parseUSBATFirmware(firmwareResp),
-		ICCID:         parseUSBATPrefixed(qccidResp, "+QCCID:"),
-		IMSI:          parseUSBATIMSI(cimiResp),
+		IMEI:          imei,
+		Firmware:      firmware,
+		ICCID:         iccid,
+		IMSI:          imsi,
 		Operator:      parseUSBATOperator(copsResp),
-		SimInserted:   strings.Contains(strings.ToUpper(cpinResp), "READY"),
+		SimInserted:   simInserted,
 		SignalDBM:     parseUSBATCSQDBM(csqResp),
 		RegStatus:     regStatus,
 		RegStatusText: registrationText(regStatus),
+		IMSStatus:     imsStatus,
 		NetworkMode:   mode,
 		NetworkDuplex: duplex,
 		RadioBand:     band,
@@ -2612,37 +2795,54 @@ func (a *app) endCallIfCurrent(expected *callSession) {
 // onURCRing 来电 RING URC：缓存来电事件并开启会话
 func (a *app) onURCRing() {
 	a.callMu.Lock()
-	defer a.callMu.Unlock()
 	a.callURCIncoming = true
 	a.callURCAt = time.Now()
 	a.beginCall("in", "")
+	a.callMu.Unlock()
+	a.invalidateCallStateCache()
+	a.recordCallActivity()
 }
 
 // onURCClip +CLIP URC：记录来电号码
 func (a *app) onURCClip(number string) {
 	a.callMu.Lock()
-	defer a.callMu.Unlock()
 	if number != "" {
 		a.callURCNumber = number
 	}
 	a.updateCallNumber(number)
+	a.callMu.Unlock()
+	a.invalidateCallStateCache()
+	a.recordCallActivity()
 }
 
 // onURCHangup NO CARRIER URC：通话结束，清空来电缓存并归档
 func (a *app) onURCHangup() {
 	a.callMu.Lock()
-	defer a.callMu.Unlock()
 	a.callURCIncoming = false
 	a.callURCNumber = ""
 	a.endCall()
+	a.callMu.Unlock()
+	a.invalidateCallStateCache()
+	a.recordCallActivity()
 }
 
 // onURCConnect CONNECT URC：外呼被接听
 func (a *app) onURCConnect() {
 	a.callMu.Lock()
-	defer a.callMu.Unlock()
 	a.callURCIncoming = false
 	a.markCallAnswered()
+	a.callMu.Unlock()
+	a.invalidateCallStateCache()
+	a.recordCallActivity()
+}
+
+// clearIncomingURCState 清除已由接听、挂断或已接通状态消费的来电 URC 缓存，
+// 防止 ATH 拒接或接通后未收到 NO CARRIER 时在 10 秒窗口内把已结束的来电再次回弹为 incoming。
+func (a *app) clearIncomingURCState() {
+	a.callMu.Lock()
+	a.callURCIncoming = false
+	a.callURCNumber = ""
+	a.callMu.Unlock()
 }
 
 // cachedURCCallState 返回 URC 缓存中的来电状态（仅 10 秒内有效）
@@ -2703,8 +2903,14 @@ type callStateInfo struct {
 
 func (a *app) currentCallState() callStateInfo {
 	a.callControlMu.Lock()
-	defer a.callControlMu.Unlock()
-	return a.queryCallState()
+	gen := a.callCacheGeneration()
+	info := a.queryCallState()
+	a.callControlMu.Unlock()
+	a.updateCallStateCacheIfCurrent(gen, info)
+	if info.State != "idle" && info.State != "unknown" {
+		a.recordCallActivity()
+	}
+	return info
 }
 
 // queryCallState is called with callControlMu held so old polls cannot replace
@@ -2741,6 +2947,7 @@ func (a *app) queryCallState() (info callStateInfo) {
 		a.trackCallSession(callStateInfo{State: "idle"})
 		return callStateInfo{State: "idle"}
 	}
+	hasIncoming := false
 	for _, call := range calls {
 		info = callStateInfo{Number: call.Number, moduleCallID: call.ID, direction: "out"}
 		if call.Dir == 1 {
@@ -2748,6 +2955,7 @@ func (a *app) queryCallState() (info callStateInfo) {
 		}
 		switch call.Stat {
 		case 4, 5: // incoming / waiting
+			hasIncoming = true
 			info.State = "incoming"
 			info.Incoming = true
 		case 2:
@@ -2762,6 +2970,9 @@ func (a *app) queryCallState() (info callStateInfo) {
 			info.singleActive = len(calls) == 1
 			info.Incoming = call.Dir == 1
 		}
+	}
+	if !hasIncoming {
+		a.clearIncomingURCState()
 	}
 	if len(calls) > 1 {
 		// A waiting/second call has no unambiguous DTMF target. Keep the
@@ -2801,7 +3012,7 @@ func (a *app) trackCallSession(info callStateInfo) {
 
 // GET /api/call/status
 func (a *app) callStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, a.currentCallState())
+	writeJSON(w, http.StatusOK, a.cachedCallState())
 }
 
 // GET /api/calls 通话记录（最新在前）
@@ -2867,10 +3078,12 @@ func (a *app) callDial(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	err = a.placeCall(plan)
+	a.invalidateCallStateCache()
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	a.recordCallActivity()
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": true})
 }
 
@@ -2892,11 +3105,14 @@ func (a *app) callAnswer(w http.ResponseWriter, _ *http.Request) {
 		return
 	}
 	response, err := a.runCallCommand("ATA", "", 10*time.Second)
+	a.invalidateCallStateCache()
 	if !a.callModeATCommandAccepted(response, err) {
 		writeError(w, http.StatusBadGateway, "模块未确认接听，请刷新通话状态")
 		return
 	}
+	a.clearIncomingURCState()
 	a.markCallAnswered()
+	a.recordCallActivity()
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "response": response})
 }
 
@@ -2916,12 +3132,15 @@ func (a *app) callHangup(w http.ResponseWriter, _ *http.Request) {
 	// control lock. Cancel that session too, even if ATH later fails.
 	a.cancelCallTones()
 	response, err := a.runCallCommand("ATH", "", 10*time.Second)
+	a.invalidateCallStateCache()
 	if !a.callModeATCommandAccepted(response, err) {
 		writeError(w, http.StatusBadGateway, "模块未确认挂断，请刷新通话状态")
 		return
 	}
-	// ATH 后模块通常也会发 NO CARRIER，endCall 幂等不会重复记录
+	// ATH 后模块可能不发 NO CARRIER，必须清空来电 URC 缓存；endCall 幂等不会重复记录
+	a.clearIncomingURCState()
 	a.endCall()
+	a.recordCallActivity()
 	a.moduleVoiceMu.Lock()
 	voiceRouteActive := a.moduleVoiceRoute || a.moduleVoiceRouteStarting
 	a.moduleVoiceMu.Unlock()
@@ -3144,6 +3363,7 @@ func (a *app) setUSBNetMode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	a.invalidateUSBNetStatusCache()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"mode":         body.Mode,
 		"response":     response,
@@ -3896,6 +4116,7 @@ func (a *app) switchESIM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	a.invalidateSIMMSISDNCache()
+	a.invalidateUSBATSIMStatusCache()
 	a.updateESIMOperation(operation.ID, esimOperationStateRun, "module_restart", "Profile 切换已提交，正在重启模块…", 70)
 
 	// Enabling a Profile resets the eUICC, but the DJI modem can keep the

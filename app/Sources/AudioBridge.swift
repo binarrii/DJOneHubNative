@@ -23,6 +23,7 @@ struct CallAudioState: Equatable {
     var activeOutputName: String?
     var phase: Phase = .idle
     var message: String?
+    var warning: String?
     var isRunning: Bool { phase == .running }
 }
 
@@ -49,7 +50,16 @@ final class AudioBridge: @unchecked Sendable {
         let input: DeviceFormat?
         let output: DeviceFormat?
         let isModule: Bool
+        var transportType: UInt32 = 0
         var option: CallAudioDevice { CallAudioDevice(uid: uid, name: name) }
+        var identity: String { "\(uid) \(name)".lowercased() }
+        var isIntrinsicPureOutput: Bool {
+            let lowerUID = uid.lowercased()
+            return lowerUID == "builtinspeakerdevice"
+                || identity.contains("builtinspeaker")
+                || transportType == kAudioDeviceTransportTypeHDMI
+                || transportType == kAudioDeviceTransportTypeDisplayPort
+        }
     }
 
     private struct Route: Equatable {
@@ -57,6 +67,21 @@ final class AudioBridge: @unchecked Sendable {
         let moduleOutput: Device
         let microphone: Device
         let speaker: Device
+
+        /// 按实际音频方向比较路由等价性，忽略 VoiceProcessingIO 在运行期注入到
+        /// 播放设备或模块输出接口的回声参考流（input）以及麦克风通道数变化。
+        func isEquivalent(to other: Route) -> Bool {
+            microphone.id == other.microphone.id
+                && microphone.uid == other.microphone.uid
+                && speaker.id == other.speaker.id
+                && speaker.uid == other.speaker.uid
+                && moduleInput.id == other.moduleInput.id
+                && moduleInput.uid == other.moduleInput.uid
+                && moduleInput.input == other.moduleInput.input
+                && moduleOutput.id == other.moduleOutput.id
+                && moduleOutput.uid == other.moduleOutput.uid
+                && moduleOutput.output == other.moduleOutput.output
+        }
     }
 
     private struct Listener {
@@ -81,15 +106,19 @@ final class AudioBridge: @unchecked Sendable {
     private var state = CallAudioState()
     private var observer: ((CallAudioState) -> Void)?
     private var devices: [Device] = []
+    private var knownNativeInputUIDs = Set<String>()
+    private var knownPureOutputUIDs = Set<String>()
     private var listeners: [Listener] = []
     private var watchedDevices = Set<AudioDeviceID>()
     private var wantsAudio = false
     private var engine: AVAudioEngine?
     private var engineObserver: NSObjectProtocol?
+    private var activePipeline: AudioPipeline?
     private var registrations: [IORegistration] = []
     private var activeRoute: Route?
     private var attemptedRoute: Route?
     private var healthTimer: DispatchSourceTimer?
+    private var healthCheckTicks = 0
     private var reconfigureWork: DispatchWorkItem?
 
     private init() {
@@ -178,6 +207,7 @@ final class AudioBridge: @unchecked Sendable {
                 self.attemptedRoute = nil
                 self.state.phase = .idle
                 self.state.message = nil
+                self.state.warning = nil
                 self.publish()
                 // 调用者必须等主机 IO 释放后再发送 ATH/模块路由停止请求。
                 continuation.resume()
@@ -202,17 +232,32 @@ final class AudioBridge: @unchecked Sendable {
         return value.takeRetainedValue() as String
     }
 
-    private func uintProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector) -> UInt32? {
-        var address = propertyAddress(selector)
+    private func uintProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                              scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                              element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> UInt32? {
+        var address = propertyAddress(selector, scope: scope, element: element)
+        guard AudioObjectHasProperty(id, &address) else { return nil }
         var value: UInt32 = 0
         var size = UInt32(MemoryLayout<UInt32>.size)
         guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
         return value
     }
 
+    private func floatProperty(_ id: AudioObjectID, _ selector: AudioObjectPropertySelector,
+                               scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                               element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> Float32? {
+        var address = propertyAddress(selector, scope: scope, element: element)
+        guard AudioObjectHasProperty(id, &address) else { return nil }
+        var value: Float32 = 0
+        var size = UInt32(MemoryLayout<Float32>.size)
+        guard AudioObjectGetPropertyData(id, &address, 0, nil, &size, &value) == noErr else { return nil }
+        return value
+    }
+
     private func propertyAddress(_ selector: AudioObjectPropertySelector,
-                                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> AudioObjectPropertyAddress {
-        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+                                 scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+                                 element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(mSelector: selector, mScope: scope, mElement: element)
     }
 
     private func streamFormat(device: AudioDeviceID, scope: AudioObjectPropertyScope) -> DeviceFormat? {
@@ -265,19 +310,73 @@ final class AudioBridge: @unchecked Sendable {
             let uid = stringProperty(id, kAudioDevicePropertyDeviceUID)
             let name = stringProperty(id, kAudioObjectPropertyName)
             let identity = "\(uid) \(name)".lowercased()
-            // VoiceProcessingIO 的内部聚合设备不是用户可选的麦克风/扬声器。
-            guard !uid.isEmpty, !identity.contains("voiceprocessing"),
+            let transportType = uintProperty(id, kAudioDevicePropertyTransportType) ?? 0
+            // VoiceProcessingIO 的内部聚合设备（含 CADefaultDeviceAggregate）不是用户可选的麦克风/扬声器。
+            guard !uid.isEmpty,
+                  transportType != kAudioDeviceTransportTypeAggregate,
+                  !identity.contains("cadefaultdeviceaggregate"),
+                  !identity.contains("voiceprocessing"),
                   !identity.contains("vpau"), !identity.contains("vpio") else { return nil }
             let isModule = ["ac interface", "as interface", "baiwang", "百旺", "quectel"].contains { identity.contains($0) }
             return Device(id: id, uid: uid, name: name.isEmpty ? uid : name,
                           input: streamFormat(device: id, scope: kAudioObjectPropertyScopeInput),
-                          output: streamFormat(device: id, scope: kAudioObjectPropertyScopeOutput), isModule: isModule)
+                          output: streamFormat(device: id, scope: kAudioObjectPropertyScopeOutput),
+                          isModule: isModule,
+                          transportType: transportType)
         }
         devices.sort { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        state.inputs = devices.filter { !$0.isModule && $0.input != nil }.map(\.option)
+        if engine == nil {
+            for device in devices where !device.isModule {
+                if device.input != nil && !device.isIntrinsicPureOutput {
+                    knownNativeInputUIDs.insert(device.uid)
+                    knownPureOutputUIDs.remove(device.uid)
+                } else if device.output != nil {
+                    knownPureOutputUIDs.insert(device.uid)
+                    knownNativeInputUIDs.remove(device.uid)
+                }
+            }
+        }
+        state.inputs = devices.filter { canUseAsHostInput($0) }.map(\.option)
         state.outputs = devices.filter { !$0.isModule && $0.output != nil }.map(\.option)
         // 暂时 isAlive=0 的设备仍需监听，恢复时不一定会发生设备列表变更。
         updateDeviceListeners(Set(ids))
+    }
+
+    private func canUseAsHostInput(_ device: Device) -> Bool {
+        guard !device.isModule, device.input != nil, !device.isIntrinsicPureOutput else { return false }
+        if engine != nil {
+            if knownPureOutputUIDs.contains(device.uid) { return false }
+            if (activeRoute ?? attemptedRoute)?.speaker.uid == device.uid
+                && !knownNativeInputUIDs.contains(device.uid) {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func routesEquivalent(_ lhs: Route?, _ rhs: Route?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (lhs?, rhs?): return lhs.isEquivalent(to: rhs)
+        default: return false
+        }
+    }
+
+    private static func resolveModuleDevices(from devices: [Device]) -> (input: Device?, output: Device?) {
+        let moduleInputs = devices.filter { $0.isModule && $0.input != nil }
+        let moduleInput =
+            moduleInputs.first(where: { $0.identity.contains("ac interface") && $0.output == nil })
+            ?? moduleInputs.first(where: { $0.identity.contains("ac interface") })
+            ?? moduleInputs.first(where: { $0.output == nil && !$0.identity.contains("as interface") })
+            ?? moduleInputs.first(where: { !$0.identity.contains("as interface") })
+
+        let moduleOutputs = devices.filter { $0.isModule && $0.output != nil }
+        let moduleOutput =
+            moduleOutputs.first(where: { $0.identity.contains("as interface") })
+            ?? moduleOutputs.first(where: { !$0.identity.contains("ac interface") })
+            ?? moduleOutputs.first
+
+        return (moduleInput, moduleOutput)
     }
 
     private func addListener(object: AudioObjectID, selector: AudioObjectPropertySelector,
@@ -308,7 +407,7 @@ final class AudioBridge: @unchecked Sendable {
 
     private func devicesChanged() {
         refreshDevices()
-        if wantsAudio && (try? resolveRoute()) != attemptedRoute {
+        if wantsAudio && !Self.routesEquivalent(try? resolveRoute(), attemptedRoute) {
             scheduleReconfigure()
         } else {
             publish()
@@ -326,7 +425,8 @@ final class AudioBridge: @unchecked Sendable {
         } else {
             device = devices.first { $0.uid == uid }
         }
-        guard let device, !device.isModule, (isInput ? device.input : device.output) != nil else {
+        let valid = device.map { isInput ? canUseAsHostInput($0) : (!$0.isModule && $0.output != nil) } ?? false
+        guard let device, valid else {
             let name = selectedName.isEmpty ? label : selectedName
             let reason = uid.isEmpty ? "系统默认\(label)不可用或指向模块音频接口" : "所选\(label)「\(name)」已断开或不可用"
             throw BridgeError(message: "\(reason)。音频已暂停，重新连接或选择其他设备后恢复。")
@@ -337,10 +437,11 @@ final class AudioBridge: @unchecked Sendable {
     private func resolveRoute() throws -> Route {
         let microphone = try hostDevice(uid: state.inputUID, isInput: true)
         let speaker = try hostDevice(uid: state.outputUID, isInput: false)
-        guard let moduleInput = devices.first(where: { $0.isModule && $0.input != nil }) else {
+        let moduleDevices = Self.resolveModuleDevices(from: devices)
+        guard let moduleInput = moduleDevices.input else {
             throw BridgeError(message: "未找到模块音频输入设备（AC Interface）。音频已暂停，等待模块重新连接。")
         }
-        guard let moduleOutput = devices.first(where: { $0.isModule && $0.output != nil }) else {
+        guard let moduleOutput = moduleDevices.output else {
             throw BridgeError(message: "未找到模块音频输出设备（AS Interface）。音频已暂停，等待模块重新连接。")
         }
         return Route(moduleInput: moduleInput, moduleOutput: moduleOutput, microphone: microphone, speaker: speaker)
@@ -385,8 +486,7 @@ final class AudioBridge: @unchecked Sendable {
             // 启用 VoiceProcessingIO 后硬件格式可能改变，以最终格式作为监听基线。
             refreshDevices()
             let resolved = try resolveRoute()
-            guard resolved.microphone.id == route.microphone.id, resolved.speaker.id == route.speaker.id,
-                  resolved.moduleInput == route.moduleInput, resolved.moduleOutput == route.moduleOutput else {
+            guard resolved.isEquivalent(to: route) else {
                 // UAC 重新枚举/换格式时旧 IOProc 仍绑定旧设备；新路线必须实际重建。
                 scheduleReconfigure()
                 return
@@ -397,6 +497,7 @@ final class AudioBridge: @unchecked Sendable {
             state.message = nil
             state.activeInputName = route.microphone.name
             state.activeOutputName = route.speaker.name
+            state.warning = evaluateAudioWarning(route: resolved, ticks: 0)
             startHealthCheck()
         } catch {
             stopPipeline()
@@ -450,6 +551,7 @@ final class AudioBridge: @unchecked Sendable {
         let pipeline = AudioPipeline(moduleInput: moduleInputFormat, moduleOutput: moduleOutputFormat,
                                      voice: DeviceFormat(sampleRate: voiceFormat.sampleRate, channels: 1,
                                                          bits: 32, isFloat: true, isNonInterleaved: true))
+        self.activePipeline = pipeline
         let source = AVAudioSourceNode(format: voiceFormat) { isSilence, _, _, output in
             isSilence.pointee = ObjCBool(!pipeline.renderDownstream(output))
             return noErr
@@ -479,7 +581,7 @@ final class AudioBridge: @unchecked Sendable {
                 guard let self, let engine, self.engine === engine, self.wantsAudio else { return }
                 self.refreshDevices()
                 // 忽略启用语音处理本身的延迟通知，只重建已停止或设备已变化的管线。
-                if !engine.isRunning || (try? self.resolveRoute()) != self.attemptedRoute {
+                if !engine.isRunning || !Self.routesEquivalent(try? self.resolveRoute(), self.attemptedRoute) {
                     self.scheduleReconfigure()
                 }
             }
@@ -510,12 +612,13 @@ final class AudioBridge: @unchecked Sendable {
     }
 
     private func startHealthCheck() {
+        healthCheckTicks = 0
         let timer = DispatchSource.makeTimerSource(queue: controlQueue)
         timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self] in
             guard let self, self.wantsAudio, let route = self.activeRoute else { return }
             self.refreshDevices()
-            if (try? self.resolveRoute()) != route {
+            if !Self.routesEquivalent(try? self.resolveRoute(), route) {
                 // 同时检查模块，避免 UAC 失效但主机引擎仍运行时出现无声假运行。
                 self.scheduleReconfigure()
                 return
@@ -528,9 +631,15 @@ final class AudioBridge: @unchecked Sendable {
                 }
                 try self.verifyDevice(route.microphone.id, unit: input, bus: 1)
                 try self.verifyDevice(route.speaker.id, unit: output, bus: 0)
+                self.healthCheckTicks += 1
+                let warning = self.evaluateAudioWarning(route: route, ticks: self.healthCheckTicks)
+                if self.state.warning != warning {
+                    self.state.warning = warning
+                    self.publish()
+                }
             } catch {
                 self.refreshDevices()
-                if (try? self.resolveRoute()) != route {
+                if !Self.routesEquivalent(try? self.resolveRoute(), route) {
                     // 健康检查可能早于硬件通知抵达；新路线必须真正重建，不能标为已尝试。
                     self.scheduleReconfigure()
                     return
@@ -547,13 +656,82 @@ final class AudioBridge: @unchecked Sendable {
         timer.resume()
     }
 
+    private func speakerOutputStatus(_ deviceID: AudioDeviceID) -> (muted: Bool, zeroVolume: Bool) {
+        var muted = false
+        if let masterMute = uintProperty(deviceID, kAudioDevicePropertyMute,
+                                         scope: kAudioObjectPropertyScopeOutput, element: 0),
+           masterMute != 0 {
+            muted = true
+        } else {
+            let channelMutes = [UInt32(1), UInt32(2)].compactMap {
+                uintProperty(deviceID, kAudioDevicePropertyMute,
+                             scope: kAudioObjectPropertyScopeOutput, element: $0)
+            }
+            if !channelMutes.isEmpty && channelMutes.allSatisfy({ $0 != 0 }) {
+                muted = true
+            }
+        }
+
+        var zeroVolume = false
+        let volumeSelectors = [kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                               kAudioDevicePropertyVolumeScalar]
+        var volumes: [Float32] = []
+        for selector in volumeSelectors {
+            if let master = floatProperty(deviceID, selector,
+                                          scope: kAudioObjectPropertyScopeOutput, element: 0) {
+                volumes = [master]
+                break
+            }
+            let channels = [UInt32(1), UInt32(2)].compactMap {
+                floatProperty(deviceID, selector,
+                              scope: kAudioObjectPropertyScopeOutput, element: $0)
+            }
+            if !channels.isEmpty {
+                volumes = channels
+                break
+            }
+        }
+        if !volumes.isEmpty && volumes.allSatisfy({ $0 <= 0.001 }) {
+            zeroVolume = true
+        }
+        return (muted, zeroVolume)
+    }
+
+    private func evaluateAudioWarning(route: Route, ticks: Int) -> String? {
+        let speaker = speakerOutputStatus(route.speaker.id)
+        let speakerSilent = speaker.muted || speaker.zeroVolume
+        let bothInputSilent: Bool
+        if ticks >= 2, let pipeline = activePipeline {
+            let activity = pipeline.signalActivity()
+            bothInputSilent = !activity.moduleInputNonZero && !activity.microphoneNonZero
+        } else {
+            bothInputSilent = false
+        }
+
+        if speakerSilent && bothInputSilent {
+            return "当前扬声器已静音或音量为 0，且麦克风与模块音频输入均为静音。请取消静音并调高音量；如刚更新应用，请在「系统设置 → 隐私与安全性 → 麦克风」重新开关 DJOneHub 权限。"
+        }
+        if speaker.muted {
+            return "当前扬声器已硬件静音，可能导致听不到对方声音，请取消静音或检查输出设备。"
+        }
+        if speaker.zeroVolume {
+            return "当前扬声器音量为 0，可能导致听不到对方声音，请调高音量。"
+        }
+        if bothInputSilent {
+            return "未检测到麦克风和模块音频输入信号（全零静音）。请检查扬声器是否静音，或若刚更新应用，请在「系统设置 → 隐私与安全性 → 麦克风」重新开关 DJOneHub 权限后重试。"
+        }
+        return nil
+    }
+
     private func stopPipeline() {
         healthTimer?.cancel()
         healthTimer = nil
+        healthCheckTicks = 0
         if let engineObserver { NotificationCenter.default.removeObserver(engineObserver) }
         engineObserver = nil
         engine?.stop()
         engine = nil
+        activePipeline = nil
         for registration in registrations.reversed() {
             AudioDeviceStop(registration.device, registration.procID)
             AudioDeviceDestroyIOProcID(registration.device, registration.procID)
@@ -563,6 +741,7 @@ final class AudioBridge: @unchecked Sendable {
         activeRoute = nil
         state.activeInputName = nil
         state.activeOutputName = nil
+        state.warning = nil
         // 每次重建都创建独立 AudioPipeline，不让旧通话/旧设备样本进入新管线。
     }
 }
@@ -580,6 +759,13 @@ private final class AudioIOContext {
 }
 
 private final class AudioPipeline {
+    struct SignalActivity: Equatable {
+        let moduleInputCallbacks: UInt64
+        let moduleInputNonZero: Bool
+        let microphoneCallbacks: UInt64
+        let microphoneNonZero: Bool
+    }
+
     private let moduleInput: DeviceFormat
     private let moduleOutput: DeviceFormat
     private let voice: DeviceFormat
@@ -587,6 +773,10 @@ private final class AudioPipeline {
     private let upResampler: FloatResampler
     private var downSamples: [Float32] = []
     private var upSamples: [Float32] = []
+    private var moduleInputCallbacks: UInt64 = 0
+    private var moduleInputNonZero = false
+    private var microphoneCallbacks: UInt64 = 0
+    private var microphoneNonZero = false
     private let lock = NSLock()
 
     init(moduleInput: DeviceFormat, moduleOutput: DeviceFormat, voice: DeviceFormat) {
@@ -597,13 +787,29 @@ private final class AudioPipeline {
         upResampler = FloatResampler(inRate: voice.sampleRate, outRate: moduleOutput.sampleRate)
     }
 
+    func signalActivity() -> SignalActivity {
+        lock.lock()
+        defer { lock.unlock() }
+        return SignalActivity(
+            moduleInputCallbacks: moduleInputCallbacks,
+            moduleInputNonZero: moduleInputNonZero,
+            microphoneCallbacks: microphoneCallbacks,
+            microphoneNonZero: microphoneNonZero
+        )
+    }
+
     func moduleIO(input: UnsafePointer<AudioBufferList>?, output: UnsafeMutablePointer<AudioBufferList>?,
                   capture: Bool, playback: Bool) {
         if let output { silence(output) }
         guard lock.try() else { return }
         defer { lock.unlock() }
         if capture, let input {
-            downSamples.append(contentsOf: downResampler.process(readSamples(input, format: moduleInput)))
+            moduleInputCallbacks &+= 1
+            let captured = readSamples(input, format: moduleInput)
+            if !moduleInputNonZero && captured.contains(where: { $0 != 0 }) {
+                moduleInputNonZero = true
+            }
+            downSamples.append(contentsOf: downResampler.process(captured))
             capSamples(&downSamples, sampleRate: voice.sampleRate)
         }
         if playback, let output { writeSamples(&upSamples, format: moduleOutput, into: output) }
@@ -612,7 +818,12 @@ private final class AudioPipeline {
     func captureMicrophone(_ input: UnsafePointer<AudioBufferList>) {
         guard lock.try() else { return }
         defer { lock.unlock() }
-        upSamples.append(contentsOf: upResampler.process(readSamples(input, format: voice)))
+        microphoneCallbacks &+= 1
+        let captured = readSamples(input, format: voice)
+        if !microphoneNonZero && captured.contains(where: { $0 != 0 }) {
+            microphoneNonZero = true
+        }
+        upSamples.append(contentsOf: upResampler.process(captured))
         capSamples(&upSamples, sampleRate: moduleOutput.sampleRate)
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Combine
 import SwiftUI
 import UserNotifications
@@ -11,6 +12,40 @@ private enum AppLaunchMode {
     static var shouldLaunchSilently: Bool {
         CommandLine.arguments.contains("--background")
             || UserDefaults.standard.bool(forKey: "silentLaunch")
+    }
+}
+
+enum StartupMicrophonePromptDisposition: Equatable {
+    case skip
+    case clearSuppressionAndSkip
+    case promptRequestAccess
+    case promptOpenSettings(restricted: Bool)
+}
+
+enum StartupMicrophonePromptPolicy {
+    static let suppressDefaultsKey = "suppressStartupMicrophonePrompt"
+
+    static func evaluate(
+        status: AVAuthorizationStatus,
+        alreadyCheckedThisSession: Bool,
+        isSilentBackgroundStartup: Bool,
+        suppressedByUser: Bool
+    ) -> StartupMicrophonePromptDisposition {
+        guard !alreadyCheckedThisSession, !isSilentBackgroundStartup else {
+            return .skip
+        }
+        switch status {
+        case .authorized:
+            return suppressedByUser ? .clearSuppressionAndSkip : .skip
+        case .notDetermined:
+            return suppressedByUser ? .skip : .promptRequestAccess
+        case .denied:
+            return suppressedByUser ? .skip : .promptOpenSettings(restricted: false)
+        case .restricted:
+            return suppressedByUser ? .skip : .promptOpenSettings(restricted: true)
+        @unknown default:
+            return .skip
+        }
     }
 }
 
@@ -187,6 +222,12 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     private var signalImageCache: [Int: NSImage] = [:]
     /// 强引用主窗口，防止关闭（窗口被销毁）后无法重新拉起
     private var mainWindowRef: NSWindow?
+    /// 防止应用隐藏到后台后进入 App Nap，确保来电与短信监控定时任务持续执行
+    private var backgroundMonitoringActivity: NSObjectProtocol?
+    /// 本次进程生命周期内是否已完成启动麦克风权限检查
+    private var hasCheckedStartupMicrophonePermission = false
+    /// 静默启动阶段推迟权限检查，直到用户首次打开主窗口
+    private var silentLaunchDeferringMicrophoneCheck = AppLaunchMode.shouldLaunchSilently
     /// macOS 13–14 不支持 Scene 启动抑制，仅在兼容分支中隐藏首个窗口。
     private var legacyBackgroundLaunchHidePending =
         !AppRuntimeConfiguration.usesModernSceneLifecycle
@@ -198,6 +239,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        backgroundMonitoringActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep],
+            reason: "Monitor incoming VoLTE calls and SMS"
+        )
         URLProtocol.registerClass(UnixSocketURLProtocol.self)
         // 通知权限按需请求（收到短信时弹出系统授权框），启动时不自动注册
         UNUserNotificationCenter.current().delegate = self
@@ -233,7 +278,19 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
         ) { [weak self] note in
             guard let self, let window = note.object as? NSWindow,
                   !(window is NSPanel), !window.isSheet, window.parent == nil else { return }
-            guard let main = self.mainWindowRef else {
+            if let main = self.mainWindowRef {
+                if main === window {
+                    window.delegate = self
+                } else {
+                    // 新出现的窗口（如系统 reopen 时 SwiftUI 新建）：提升为新主窗口，收起旧窗口
+                    let old = self.mainWindowRef
+                    self.mainWindowRef = window
+                    window.isReleasedWhenClosed = false
+                    window.isRestorable = false
+                    window.delegate = self
+                    old?.orderOut(nil)
+                }
+            } else {
                 // 首个主窗口：接管并保留
                 self.mainWindowRef = window
                 window.isReleasedWhenClosed = false
@@ -243,20 +300,13 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
                    self.legacyBackgroundLaunchHidePending {
                     self.legacyBackgroundLaunchHidePending = false
                     window.orderOut(nil)
+                    return
                 }
-                return
             }
-            if main === window {
-                window.delegate = self
-                return
+            if window.isVisible {
+                self.silentLaunchDeferringMicrophoneCheck = false
+                self.checkStartupMicrophonePermissionIfNeeded(attachTo: window)
             }
-            // 新出现的窗口（如系统 reopen 时 SwiftUI 新建）：提升为新主窗口，收起旧窗口
-            let old = self.mainWindowRef
-            self.mainWindowRef = window
-            window.isReleasedWhenClosed = false
-            window.isRestorable = false
-            window.delegate = self
-            old?.orderOut(nil)
         }
     }
 
@@ -559,12 +609,99 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     }
 
     func showMainWindow() {
+        silentLaunchDeferringMicrophoneCheck = false
         NSApp.activate(ignoringOtherApps: true)
         guard let window = mainWindowRef ?? NSApp.windows.first(where: { !($0 is NSPanel) }) else { return }
         if window.isMiniaturized {
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        checkStartupMicrophonePermissionIfNeeded(attachTo: window)
+    }
+
+    // MARK: - 启动麦克风权限检查
+
+    private func checkStartupMicrophonePermissionIfNeeded(attachTo window: NSWindow?) {
+        let defaults = UserDefaults.standard
+        let suppressed = defaults.bool(forKey: StartupMicrophonePromptPolicy.suppressDefaultsKey)
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        let disposition = StartupMicrophonePromptPolicy.evaluate(
+            status: status,
+            alreadyCheckedThisSession: hasCheckedStartupMicrophonePermission,
+            isSilentBackgroundStartup: silentLaunchDeferringMicrophoneCheck,
+            suppressedByUser: suppressed
+        )
+        switch disposition {
+        case .skip:
+            if !silentLaunchDeferringMicrophoneCheck {
+                hasCheckedStartupMicrophonePermission = true
+            }
+        case .clearSuppressionAndSkip:
+            hasCheckedStartupMicrophonePermission = true
+            defaults.removeObject(forKey: StartupMicrophonePromptPolicy.suppressDefaultsKey)
+        case .promptRequestAccess, .promptOpenSettings:
+            hasCheckedStartupMicrophonePermission = true
+            DispatchQueue.main.async { [weak self, weak window] in
+                self?.presentStartupMicrophonePermissionAlert(disposition: disposition, attachTo: window)
+            }
+        }
+    }
+
+    private func presentStartupMicrophonePermissionAlert(
+        disposition: StartupMicrophonePromptDisposition,
+        attachTo window: NSWindow?
+    ) {
+        let alert = NSAlert()
+        switch disposition {
+        case .promptRequestAccess:
+            alert.alertStyle = .informational
+            alert.messageText = "需要麦克风权限"
+            alert.informativeText = "DJOneHub 在蜂窝语音通话中需要使用麦克风向 4G 模块传送你的声音。建议现在授权，以免来电接听时对方听不到声音。"
+            alert.addButton(withTitle: "立即授权")
+            alert.addButton(withTitle: "稍后")
+            alert.addButton(withTitle: "不再提示")
+        case .promptOpenSettings(let restricted):
+            alert.alertStyle = .warning
+            alert.messageText = "麦克风权限未开启"
+            alert.informativeText = restricted
+                ? "当前系统的麦克风访问受限（可能受屏幕使用时间或设备管理策略限制），蜂窝语音通话时对方将无法听到你的声音。"
+                : "DJOneHub 尚未获得麦克风权限，蜂窝语音通话时对方将无法听到你的声音。请在“系统设置 → 隐私与安全性 → 麦克风”中开启权限。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "稍后")
+            alert.addButton(withTitle: "不再提示")
+        case .skip, .clearSuppressionAndSkip:
+            return
+        }
+        if alert.buttons.count > 1 {
+            alert.buttons[1].keyEquivalent = "\u{1b}"
+        }
+
+        let handleResponse: (NSApplication.ModalResponse) -> Void = { response in
+            switch response {
+            case .alertFirstButtonReturn:
+                switch disposition {
+                case .promptRequestAccess:
+                    AVCaptureDevice.requestAccess(for: .audio) { _ in }
+                case .promptOpenSettings:
+                    if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                        NSWorkspace.shared.open(url)
+                    }
+                case .skip, .clearSuppressionAndSkip:
+                    break
+                }
+            case .alertThirdButtonReturn:
+                UserDefaults.standard.set(true, forKey: StartupMicrophonePromptPolicy.suppressDefaultsKey)
+            default:
+                break
+            }
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        if let targetWindow = window ?? mainWindowRef, targetWindow.isVisible {
+            alert.beginSheetModal(for: targetWindow, completionHandler: handleResponse)
+        } else {
+            handleResponse(alert.runModal())
+        }
     }
 
     // MARK: - 窗口与生命周期
@@ -581,6 +718,10 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let activity = backgroundMonitoringActivity {
+            ProcessInfo.processInfo.endActivity(activity)
+            backgroundMonitoringActivity = nil
+        }
         BackendProcess.shared.stop()
     }
 

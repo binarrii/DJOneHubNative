@@ -625,6 +625,26 @@ struct CallView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+            if store.callStatus.isActive, let warning = store.callAudio.warning, !warning.isEmpty {
+                HStack(alignment: .top, spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .accessibilityHidden(true)
+                    Text(warning)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.orange.opacity(0.12)))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(Color.orange.opacity(0.35), lineWidth: 1))
+                .accessibilityElement(children: .combine)
+            }
             if store.callStatus.isActive && (audioNeedsAttention || store.audioError != nil) {
                 Button("重新连接音频") { store.retryCallAudio() }
                     .buttonStyle(.bordered)

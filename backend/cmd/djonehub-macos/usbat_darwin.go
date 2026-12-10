@@ -39,6 +39,32 @@ type usbAT struct {
 	endpointIn  byte
 	endpointOut byte
 	mu          sync.Mutex
+	urcMu       sync.RWMutex
+	urcHandler  func(line string)
+}
+
+func (u *usbAT) SetURCHandler(handler func(line string)) {
+	if u == nil {
+		return
+	}
+	u.urcMu.Lock()
+	u.urcHandler = handler
+	u.urcMu.Unlock()
+}
+
+func (u *usbAT) dispatchURCs(lines []string) {
+	if u == nil || len(lines) == 0 {
+		return
+	}
+	u.urcMu.RLock()
+	handler := u.urcHandler
+	u.urcMu.RUnlock()
+	if handler == nil {
+		return
+	}
+	for _, line := range lines {
+		handler(line)
+	}
 }
 
 type usbATCandidate struct {
@@ -203,13 +229,20 @@ func (u *usbAT) CommandChecked(cmd string, timeout time.Duration, beforeWrite fu
 		timeout = 3 * time.Second
 	}
 
+	var urcLines []string
+	defer func() {
+		if len(urcLines) > 0 {
+			u.dispatchURCs(urcLines)
+		}
+	}()
+
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.handle == nil {
 		return "", errors.New("USB AT device is not open")
 	}
 
-	u.drainLocked()
+	urcLines = append(urcLines, u.drainLocked()...)
 	if beforeWrite != nil {
 		if err := beforeWrite(); err != nil {
 			return "", err
@@ -232,7 +265,9 @@ func (u *usbAT) CommandChecked(cmd string, timeout time.Duration, beforeWrite fu
 			if errors.Is(err, errUSBTimeout) {
 				continue
 			}
-			return strings.Join(chunks, ""), err
+			joined := strings.Join(chunks, "")
+			urcLines = append(urcLines, extractCallURCLines(joined)...)
+			return joined, err
 		}
 		if len(data) == 0 {
 			continue
@@ -240,13 +275,16 @@ func (u *usbAT) CommandChecked(cmd string, timeout time.Duration, beforeWrite fu
 		chunks = append(chunks, string(data))
 		joined := strings.Join(chunks, "")
 		if atResponseComplete(joined) {
+			urcLines = append(urcLines, extractCallURCLines(joined)...)
 			return normalizeATResponse(joined), nil
 		}
 	}
 	if len(chunks) == 0 {
 		return "", errors.New("USB AT command timed out without response")
 	}
-	return normalizeATResponse(strings.Join(chunks, "")), nil
+	joined := strings.Join(chunks, "")
+	urcLines = append(urcLines, extractCallURCLines(joined)...)
+	return normalizeATResponse(joined), nil
 }
 
 // CommandWithPrompt executes an AT command that enters an interactive input
@@ -269,13 +307,20 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 		timeout = 30 * time.Second
 	}
 
+	var urcLines []string
+	defer func() {
+		if len(urcLines) > 0 {
+			u.dispatchURCs(urcLines)
+		}
+	}()
+
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if u.handle == nil {
 		return "", errors.New("USB AT device is not open")
 	}
 
-	u.drainLocked()
+	urcLines = append(urcLines, u.drainLocked()...)
 	if err := u.bulkWriteLocked(u.endpointOut, []byte(cmd+"\r"), timeout); err != nil {
 		return "", err
 	}
@@ -293,7 +338,9 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 			if errors.Is(err, errUSBTimeout) {
 				continue
 			}
-			return normalizeATResponse(response.String()), err
+			joined := response.String()
+			urcLines = append(urcLines, extractCallURCLines(joined)...)
+			return normalizeATResponse(joined), err
 		}
 		if len(data) == 0 {
 			continue
@@ -303,12 +350,14 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 
 		if !promptReceived {
 			if atResponseIsError(joined) {
+				urcLines = append(urcLines, extractCallURCLines(joined)...)
 				return normalizeATResponse(joined), nil
 			}
 			if !atResponseHasPrompt(joined) {
 				continue
 			}
 			if err := u.bulkWriteLocked(u.endpointOut, followUp, time.Until(deadline)); err != nil {
+				urcLines = append(urcLines, extractCallURCLines(joined)...)
 				return normalizeATResponse(joined), err
 			}
 			promptReceived = true
@@ -316,6 +365,7 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 		}
 
 		if atResponseComplete(joined) {
+			urcLines = append(urcLines, extractCallURCLines(joined)...)
 			return normalizeATResponse(joined), nil
 		}
 	}
@@ -327,17 +377,28 @@ func (u *usbAT) CommandWithPrompt(cmd string, followUp []byte, timeout time.Dura
 	if response.Len() == 0 {
 		return "", errors.New("USB interactive AT command timed out without response")
 	}
-	return normalizeATResponse(response.String()), errors.New("USB interactive AT command timed out before completion")
+	joined := response.String()
+	urcLines = append(urcLines, extractCallURCLines(joined)...)
+	return normalizeATResponse(joined), errors.New("USB interactive AT command timed out before completion")
 }
 
 var errUSBTimeout = errors.New("usb timeout")
 
-func (u *usbAT) drainLocked() {
+func (u *usbAT) drainLocked() []string {
+	var drained strings.Builder
 	for {
-		if _, err := u.bulkReadLocked(u.endpointIn, 80*time.Millisecond); err != nil {
-			return
+		data, err := u.bulkReadLocked(u.endpointIn, 80*time.Millisecond)
+		if len(data) > 0 {
+			drained.Write(data)
+		}
+		if err != nil {
+			break
 		}
 	}
+	if drained.Len() == 0 {
+		return nil
+	}
+	return extractCallURCLines(drained.String())
 }
 
 func (u *usbAT) Description() string {

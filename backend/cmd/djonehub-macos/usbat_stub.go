@@ -15,6 +15,8 @@ func openDJIUSBAT() (*usbAT, error) {
 
 func (u *usbAT) Close() {}
 
+func (u *usbAT) SetURCHandler(_ func(line string)) {}
+
 func (u *usbAT) Command(_ string, _ time.Duration) (string, error) {
 	return "", errors.New("USB AT is unavailable in this build")
 }

@@ -333,6 +333,7 @@ func (a *app) monitorESIMSwitch(operationID, targetICCID, initialWarning string,
 			return
 		}
 		if err := a.ensureUSBAT(); err == nil {
+			a.invalidateUSBATSIMStatusCache()
 			if status, statusErr := a.usbATStatus(); statusErr == nil {
 				current := normalizeSIMIdentifier(status.ICCID)
 				if status.SimInserted && current != "" && current == target {
