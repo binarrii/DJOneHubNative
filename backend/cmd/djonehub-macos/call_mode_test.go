@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -548,6 +549,13 @@ func TestCallAudioStartCancelsAndRollsBackOnHangupRace(t *testing.T) {
 	if startRec.Code != http.StatusConflict {
 		t.Fatalf("expected canceled audio start to return 409, got %d body=%s", startRec.Code, startRec.Body.String())
 	}
+	var startPayload codedErrorPayload
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startPayload); err != nil {
+		t.Fatalf("decode start error body: %v (raw=%s)", err, startRec.Body.String())
+	}
+	if startPayload.Code != "call_ended" {
+		t.Fatalf("start error code = %q, want call_ended (body=%s)", startPayload.Code, startRec.Body.String())
+	}
 	if hangupRec.Code != http.StatusOK {
 		t.Fatalf("hangup status=%d body=%s, want 200", hangupRec.Code, hangupRec.Body.String())
 	}
@@ -807,5 +815,196 @@ func TestNeedsInterfaceRecoveryAfterRebootTimeoutSetsAuthorizationFlags(t *testi
 	mu.Unlock()
 	if waited < 70*time.Millisecond {
 		t.Fatalf("post-reboot ADB probe fired too early after new enumeration: waited=%v, want >= 70ms", waited)
+	}
+}
+
+func TestCallHangupAlreadyIdleStopsActiveModuleVoiceRouteAndInvalidatesCache(t *testing.T) {
+	t.Run("cleans up active route and invalidates cache", func(t *testing.T) {
+		var callActive atomic.Bool
+		callActive.Store(true)
+		var athSent atomic.Bool
+		var cleanupRan atomic.Bool
+
+		application := &app{
+			dataDir:           t.TempDir(),
+			adbReconnectDelay: time.Millisecond,
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				switch command {
+				case "AT+CLCC":
+					if callActive.Load() {
+						return "+CLCC: 1,0,0,0,0,\"10086\",129\r\nOK\r\n", nil
+					}
+					return "OK\r\n", nil
+				case "ATH":
+					athSent.Store(true)
+					return "OK\r\n", nil
+				default:
+					return "OK\r\n", nil
+				}
+			},
+			openADB: func() (adbRunner, error) {
+				return &fakeADBClient{
+					onShell: func(command string) (string, int, error) {
+						if strings.Contains(command, "echo 0 > /sys/class/android_usb/f_audio/audio_enable") {
+							cleanupRan.Store(true)
+						}
+						return "", 0, nil
+					},
+				}, nil
+			},
+		}
+
+		// Warm call state cache with an active call and mark module voice route active.
+		if state := application.currentCallState(); state.State != "active" {
+			t.Fatalf("initial call state = %q, want active", state.State)
+		}
+		application.setModuleVoiceRoute(true)
+
+		// Remote party hangs up right before the user clicks hangup in the app.
+		callActive.Store(false)
+
+		rec := httptest.NewRecorder()
+		application.callHangup(rec, httptest.NewRequest(http.MethodPost, "/api/call/hangup", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("hangup status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode hangup body: %v", err)
+		}
+		if payload["accepted"] != true || payload["already_idle"] != true {
+			t.Fatalf("unexpected hangup payload: %#v", payload)
+		}
+		if athSent.Load() {
+			t.Fatal("ATH should not be sent when AT+CLCC is already idle")
+		}
+		if !cleanupRan.Load() {
+			t.Fatal("expected module voice route cleanup to run when hangup observes already_idle")
+		}
+		application.moduleVoiceMu.Lock()
+		routeActive := application.moduleVoiceRoute
+		application.moduleVoiceMu.Unlock()
+		if routeActive {
+			t.Fatal("moduleVoiceRoute remained true after already_idle hangup cleanup")
+		}
+		if cached := application.cachedCallState(); cached.State != "idle" {
+			t.Fatalf("cachedCallState after already_idle hangup = %q, want idle", cached.State)
+		}
+	})
+
+	t.Run("propagates cleanup warning when already_idle rollback fails", func(t *testing.T) {
+		application := &app{
+			dataDir:           t.TempDir(),
+			adbReconnectDelay: time.Millisecond,
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				if command == "AT+CLCC" {
+					return "OK\r\n", nil
+				}
+				return "OK\r\n", nil
+			},
+			openADB: func() (adbRunner, error) {
+				return nil, errors.New("adb busy")
+			},
+		}
+		application.setModuleVoiceRoute(true)
+
+		rec := httptest.NewRecorder()
+		application.callHangup(rec, httptest.NewRequest(http.MethodPost, "/api/call/hangup", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("hangup status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode hangup body: %v", err)
+		}
+		warning, _ := payload["warning"].(string)
+		if !strings.Contains(warning, "通话已挂断，但模块音频路由清理未完全确认：") {
+			t.Fatalf("warning = %q, want cleanup warning prefix", warning)
+		}
+	})
+}
+
+func TestCallAudioStartReturnsCodedErrorsForLifecycleVsFailure(t *testing.T) {
+	dataDir := setupTestVoiceRuntimeDir(t)
+	readyStatus := newCallModeStatus("ready", "通话模式已就绪")
+	readyStatus.ADBEnabled = true
+	readyStatus.UACEnabled = true
+	readyStatus.InterfacesReady = true
+	readyStatus.VoiceConfigured = true
+	readyStatus.RuntimeDownloaded = true
+
+	t.Run("call mode not ready", func(t *testing.T) {
+		application := &app{
+			dataDir:           t.TempDir(),
+			callMode:          newCallModeStatus("preparing", "正在准备"),
+			callModeOperation: true,
+		}
+		rec := httptest.NewRecorder()
+		application.callAudioStartAPI(rec, httptest.NewRequest(http.MethodPost, "/api/call/audio/start", nil))
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+		}
+		var payload codedErrorPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode body: %v", err)
+		}
+		if payload.Code != "call_mode_not_ready" {
+			t.Fatalf("code = %q, want call_mode_not_ready", payload.Code)
+		}
+	})
+
+	cases := []struct {
+		name        string
+		clccResp    string
+		wantCode    string
+		wantMessage string
+	}{
+		{
+			name:        "idle call",
+			clccResp:    "OK\r\n",
+			wantCode:    "call_not_active",
+			wantMessage: "当前没有通话中的呼叫，未启动通话音频路由",
+		},
+		{
+			name:     "unknown AT error",
+			clccResp: "ERROR\r\n",
+			wantCode: "call_state_unknown",
+		},
+		{
+			name:     "dialing not yet active",
+			clccResp: "+CLCC: 1,0,2,0,0,\"10086\",129\r\nOK\r\n",
+			wantCode: "call_state_not_active",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			application := &app{
+				dataDir:             dataDir,
+				callMode:            readyStatus,
+				moduleVoicePrepared: true,
+				callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+					if command == "AT+CLCC" {
+						return tc.clccResp, nil
+					}
+					return "OK\r\n", nil
+				},
+			}
+			rec := httptest.NewRecorder()
+			application.callAudioStartAPI(rec, httptest.NewRequest(http.MethodPost, "/api/call/audio/start", nil))
+			if rec.Code != http.StatusConflict {
+				t.Fatalf("status = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+			}
+			var payload codedErrorPayload
+			if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			if payload.Code != tc.wantCode {
+				t.Fatalf("code = %q, want %q (body=%s)", payload.Code, tc.wantCode, rec.Body.String())
+			}
+			if tc.wantMessage != "" && payload.Error != tc.wantMessage {
+				t.Fatalf("error = %q, want %q", payload.Error, tc.wantMessage)
+			}
+		})
 	}
 }

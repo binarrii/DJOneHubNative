@@ -1449,16 +1449,24 @@ func (a *app) callModeReadyForCall() error {
 
 func (a *app) callAudioStartAPI(w http.ResponseWriter, r *http.Request) {
 	if err := a.callModeReadyForCall(); err != nil {
-		writeError(w, http.StatusConflict, err.Error())
+		writeCodedError(w, http.StatusConflict, "call_mode_not_ready", err.Error(), true)
 		return
 	}
-	if call := a.currentCallState(); call.State != "active" {
-		writeError(w, http.StatusConflict, "当前没有通话中的呼叫，未启动通话音频路由")
+	switch call := a.currentCallState(); call.State {
+	case "active":
+	case "idle":
+		writeCodedError(w, http.StatusConflict, "call_not_active", "当前没有通话中的呼叫，未启动通话音频路由", false)
+		return
+	case "unknown":
+		writeCodedError(w, http.StatusConflict, "call_state_unknown", "无法确认当前通话状态，未启动通话音频路由", true)
+		return
+	default:
+		writeCodedError(w, http.StatusConflict, "call_state_not_active", "当前通话尚未接通，未启动通话音频路由", true)
 		return
 	}
 	sess := a.activeCallSession()
 	if sess == nil {
-		writeError(w, http.StatusConflict, "通话已结束，未启动通话音频路由")
+		writeCodedError(w, http.StatusConflict, "call_ended", "通话已结束，未启动通话音频路由", false)
 		return
 	}
 	ctx, cancel := context.WithCancel(r.Context())
@@ -1471,7 +1479,11 @@ func (a *app) callAudioStartAPI(w http.ResponseWriter, r *http.Request) {
 
 	if err := a.startModuleVoiceRouteContext(ctx, a.runtimeDirectory()); err != nil {
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
-			writeError(w, http.StatusConflict, "通话音频启动已取消")
+			code := "audio_start_canceled"
+			if sess.ctx.Err() != nil || !a.isCallSessionActive(sess) {
+				code = "call_ended"
+			}
+			writeCodedError(w, http.StatusConflict, code, "通话音频启动已取消", false)
 			return
 		}
 		writeError(w, http.StatusBadGateway, err.Error())
@@ -1479,7 +1491,7 @@ func (a *app) callAudioStartAPI(w http.ResponseWriter, r *http.Request) {
 	}
 	if ctx.Err() != nil || !a.isCallSessionActive(sess) {
 		_ = a.stopModuleVoiceRoute(a.runtimeDirectory())
-		writeError(w, http.StatusConflict, "通话已结束，已回滚模块通话音频路由")
+		writeCodedError(w, http.StatusConflict, "call_ended", "通话已结束，已回滚模块通话音频路由", false)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"started": true, "runtime_version": moduleVoiceVersion})

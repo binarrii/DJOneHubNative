@@ -3130,6 +3130,20 @@ func (a *app) callAnswer(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "response": response})
 }
 
+func (a *app) stopActiveModuleVoiceRouteAfterHangup() string {
+	a.moduleVoiceMu.Lock()
+	voiceRouteActive := a.moduleVoiceRoute || a.moduleVoiceRouteStarting
+	a.moduleVoiceMu.Unlock()
+	if !voiceRouteActive {
+		return ""
+	}
+	if stopErr := a.stopModuleVoiceRoute(a.runtimeDirectory()); stopErr != nil {
+		log.Printf("stop module voice route after hangup: %v", stopErr)
+		return "通话已挂断，但模块音频路由清理未完全确认：" + stopErr.Error()
+	}
+	return ""
+}
+
 // POST /api/call/hangup
 func (a *app) callHangup(w http.ResponseWriter, _ *http.Request) {
 	// Cancel before waiting for an in-flight AT command. No queued tone may
@@ -3139,7 +3153,14 @@ func (a *app) callHangup(w http.ResponseWriter, _ *http.Request) {
 	defer a.callControlMu.Unlock()
 	defer a.resumeManualCallTones()
 	if state := a.queryCallState().State; state == "idle" {
-		writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "already_idle": true})
+		a.invalidateCallStateCache()
+		a.clearIncomingURCState()
+		a.endCall()
+		resp := map[string]any{"accepted": true, "already_idle": true}
+		if warning := a.stopActiveModuleVoiceRouteAfterHangup(); warning != "" {
+			resp["warning"] = warning
+		}
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	// A concurrent dial may have created a session while we waited for the
@@ -3155,16 +3176,7 @@ func (a *app) callHangup(w http.ResponseWriter, _ *http.Request) {
 	a.clearIncomingURCState()
 	a.endCall()
 	a.recordCallActivity()
-	a.moduleVoiceMu.Lock()
-	voiceRouteActive := a.moduleVoiceRoute || a.moduleVoiceRouteStarting
-	a.moduleVoiceMu.Unlock()
-	warning := ""
-	if voiceRouteActive {
-		if stopErr := a.stopModuleVoiceRoute(a.runtimeDirectory()); stopErr != nil {
-			log.Printf("stop module voice route after hangup: %v", stopErr)
-			warning = "通话已挂断，但模块音频路由清理未完全确认：" + stopErr.Error()
-		}
-	}
+	warning := a.stopActiveModuleVoiceRouteAfterHangup()
 	writeJSON(w, http.StatusOK, map[string]any{"accepted": true, "response": response, "warning": warning})
 }
 

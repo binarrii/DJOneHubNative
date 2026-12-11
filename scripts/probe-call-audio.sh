@@ -202,9 +202,111 @@ extension AudioBridge {
     }
 }
 
+func probeCallAudioLifecyclePolicy() {
+    // 挂断阶段 1/2（hangupInFlight == true）与阶段 3（hangupSuppressed == true）均必须拦截自动启动
+    precondition(!CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: true, hangupSuppressed: true,
+        moduleRouteStarted: false, activationInFlight: false, currentAudioError: nil),
+        "挂断执行期间不应自动启动音频")
+    precondition(!CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: false, hangupSuppressed: true,
+        moduleRouteStarted: false, activationInFlight: false, currentAudioError: nil),
+        "挂断完成等待 idle 同步期间不应自动启动音频")
+
+    // 模块路由已开启或启动中时不应重复触发
+    precondition(!CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: false, hangupSuppressed: false,
+        moduleRouteStarted: true, activationInFlight: false, currentAudioError: nil),
+        "模块路由已开启时（如主机耳机短暂断开）不应重新启动模块路由")
+    precondition(!CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: false, hangupSuppressed: false,
+        moduleRouteStarted: false, activationInFlight: true, currentAudioError: nil),
+        "音频启动任务在途时不应重复触发")
+
+    // 已有真实错误时避免每 2 秒轮询反复闪烁，但通话模式首次从非 ready 跃迁到 ready 时应自动恢复
+    precondition(!CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: false, hangupSuppressed: false,
+        moduleRouteStarted: false, activationInFlight: false, currentAudioError: "麦克风权限未开启"),
+        "通话模式已就绪且存在启动错误时不应由轮询每 2 秒自动重试")
+    precondition(CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: false, callActive: true,
+        hangupInFlight: false, hangupSuppressed: false,
+        moduleRouteStarted: false, activationInFlight: false,
+        currentAudioError: CallAudioLifecyclePolicy.preReadyAudioErrorMessage),
+        "通话模式首次就绪跃迁时应自动启动音频")
+    precondition(CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+        modeReady: true, previousModeReady: true, callActive: true,
+        hangupInFlight: false, hangupSuppressed: false,
+        moduleRouteStarted: false, activationInFlight: false, currentAudioError: nil),
+        "正常接通且无错误时应允许自动启动音频")
+
+    // 挂断抑制释放规则：同会话 active 与 unknown 保持抑制；idle/新来电/拨号或新会话 active 释放抑制
+    let sameActive = CallStatus(state: "active", number: "10086", incoming: false, active: true, sessionID: "sess-1")
+    let nextActive = CallStatus(state: "active", number: "10010", incoming: false, active: true, sessionID: "sess-2")
+    let unknownStatus = CallStatus(state: "unknown", number: "10086", incoming: false, active: false)
+    let idleStatus = CallStatus(state: "idle", number: nil, incoming: false, active: false)
+    let incomingStatus = CallStatus(state: "incoming", number: "10010", incoming: true, active: false)
+    let dialingStatus = CallStatus(state: "dialing", number: "10010", incoming: false, active: false)
+
+    precondition(!CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: sameActive, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "同会话仍为 active 时不应提前释放挂断抑制")
+    precondition(!CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: unknownStatus, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "unknown 瞬态不应提前释放挂断抑制")
+    precondition(!CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: nextActive, hangingUpSessionID: "sess-1", hangupInFlight: true),
+        "hangup 请求在途时不应释放挂断抑制")
+    precondition(CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: nextActive, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "进入新 sessionID 通话后应释放挂断抑制")
+    precondition(CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: idleStatus, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "回到 idle 后应释放挂断抑制")
+    precondition(CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: incomingStatus, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "进入新来电后应释放挂断抑制")
+    precondition(CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+        for: dialingStatus, hangingUpSessionID: "sess-1", hangupInFlight: false),
+        "进入新拨号后应释放挂断抑制")
+
+    // 良性生命周期终止与真实故障分类
+    for benignCode in ["call_not_active", "call_ended", "audio_start_canceled"] {
+        let err = APIError.server(409, code: benignCode, message: "ended", recoverable: false)
+        precondition(CallAudioLifecyclePolicy.isBenignAudioStartError(err, hangupInFlight: false, hangupSuppressed: false),
+                     "409 \(benignCode) 应识别为良性生命周期终止")
+    }
+    precondition(CallAudioLifecyclePolicy.isBenignAudioStartError(CancellationError(), hangupInFlight: false, hangupSuppressed: false),
+                 "CancellationError 应识别为良性取消")
+    precondition(CallAudioLifecyclePolicy.isBenignAudioStartError(URLError(.cancelled), hangupInFlight: false, hangupSuppressed: false),
+                 "URLError.cancelled 应识别为良性取消")
+    let adbErr = APIError.server(502, code: nil, message: "ADB error", recoverable: false)
+    precondition(CallAudioLifecyclePolicy.isBenignAudioStartError(adbErr, hangupInFlight: true, hangupSuppressed: false),
+                 "挂断执行中收到的启动报错应静默忽略")
+    precondition(CallAudioLifecyclePolicy.isBenignAudioStartError(adbErr, hangupInFlight: false, hangupSuppressed: true),
+                 "挂断抑制期间收到的启动报错应静默忽略")
+    precondition(!CallAudioLifecyclePolicy.isBenignAudioStartError(adbErr, hangupInFlight: false, hangupSuppressed: false),
+                 "正常通话中的 502 ADB 故障必须保留展示")
+    for realConflictCode in ["call_mode_not_ready", "call_state_unknown", "call_state_not_active"] {
+        let err = APIError.server(409, code: realConflictCode, message: "conflict", recoverable: true)
+        precondition(!CallAudioLifecyclePolicy.isBenignAudioStartError(err, hangupInFlight: false, hangupSuppressed: false),
+                     "409 \(realConflictCode) 属于真实异常，不能静默吞掉")
+    }
+    precondition(!CallAudioLifecyclePolicy.isBenignAudioStartError(APIError.httpStatus(409), hangupInFlight: false, hangupSuppressed: false),
+                 "无错误码的 409 在非挂断态不能静默吞掉")
+
+    print("PASS call audio lifecycle policy: 挂断三阶段抑制、良性 409 收敛与真实错误保留")
+}
+
 AudioPipeline.probePCM()
 probeResampler()
 AudioBridge.probeVPIORouteEquivalenceAndModuleResolution()
+probeCallAudioLifecyclePolicy()
 let bridge = AudioBridge.shared
 var receivedCatalog = false
 bridge.observe { state in
@@ -227,5 +329,11 @@ DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(10)) {
 }
 RunLoop.main.run()
 SWIFT
-xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" "$probe_dir/main.swift" -o "$probe_dir/probe"
+xcrun swiftc -swift-version 5 -target "$(uname -m)-apple-macos13.0" \
+  app/Sources/Models.swift \
+  app/Sources/UnixSocketURLProtocol.swift \
+  app/Sources/LocalBackendAuthentication.swift \
+  app/Sources/APIClient.swift \
+  "$probe_dir/main.swift" \
+  -o "$probe_dir/probe"
 "$probe_dir/probe"

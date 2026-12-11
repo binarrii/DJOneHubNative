@@ -683,6 +683,74 @@ struct CallAudioStopResult: Decodable {
     let stopped: Bool
 }
 
+struct CallAudioLifecyclePolicy {
+    static let preReadyAudioErrorMessage = "通话已接通，但通话模式尚未就绪。请挂断后完成运行时准备。"
+
+    static func shouldAutoStartFromCallModePoll(
+        modeReady: Bool,
+        previousModeReady: Bool,
+        callActive: Bool,
+        hangupInFlight: Bool,
+        hangupSuppressed: Bool,
+        moduleRouteStarted: Bool,
+        activationInFlight: Bool,
+        currentAudioError: String?
+    ) -> Bool {
+        modeReady
+            && callActive
+            && !hangupInFlight
+            && !hangupSuppressed
+            && !moduleRouteStarted
+            && !activationInFlight
+            && (currentAudioError == nil || !previousModeReady)
+    }
+
+    static func shouldReleaseHangupSuppression(
+        for status: CallStatus,
+        hangingUpSessionID: String?,
+        hangupInFlight: Bool
+    ) -> Bool {
+        if status.state == "unknown" {
+            return false
+        }
+        if !status.isActive {
+            return true
+        }
+        if !hangupInFlight,
+           let hangingUpSessionID,
+           let currentSessionID = status.sessionID,
+           currentSessionID != hangingUpSessionID {
+            return true
+        }
+        return false
+    }
+
+    static func isBenignAudioStartError(
+        _ error: Error,
+        hangupInFlight: Bool,
+        hangupSuppressed: Bool
+    ) -> Bool {
+        if error is CancellationError {
+            return true
+        }
+        if let urlError = error as? URLError, urlError.code == .cancelled {
+            return true
+        }
+        if let apiError = error as? APIError, apiError.statusCode == 409 {
+            switch apiError.code {
+            case "call_not_active", "call_ended", "audio_start_canceled":
+                return true
+            default:
+                break
+            }
+        }
+        if hangupInFlight || hangupSuppressed {
+            return true
+        }
+        return false
+    }
+}
+
 /// GET /api/network/services
 struct NetworkService: Decodable, Identifiable {
     let name: String

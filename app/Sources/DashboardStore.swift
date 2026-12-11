@@ -53,6 +53,8 @@ final class DashboardStore: ObservableObject {
     private var refreshInFlight = false
     private var callModeRefreshInFlight = false
     private var callStatusRefreshInFlight = false
+    private var callStatusRefreshPending = false
+    private var callStatusGeneration: UInt64 = 0
 
     @Published var usbnetEnabled = false
     @Published var usbnetLoaded = false
@@ -129,6 +131,8 @@ final class DashboardStore: ObservableObject {
     private var audioActivationID: UUID?
     private var audioStopTask: Task<Void, Never>?
     private var audioModuleRouteStarted = false
+    private var hangupSuppressesAudioStart = false
+    private var hangingUpSessionID: String?
 
     private static let moduleNetworkDisconnectedError = "4G 模块网卡未连接"
     private static let automaticNetworkRecoveryCooldown: TimeInterval = 10 * 60
@@ -164,6 +168,12 @@ final class DashboardStore: ObservableObject {
     private func reset() {
         cancelDTMF()
         callHangupInFlight = false
+        hangupSuppressesAudioStart = false
+        hangingUpSessionID = nil
+        callStatusGeneration &+= 1
+        callStatusRefreshPending = false
+        voiceError = nil
+        audioError = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
         networkRecovering = false
@@ -593,6 +603,7 @@ final class DashboardStore: ObservableObject {
                 let previousBackupPath = callModeStatus?.backupPath
                 let status: CallModeStatus = try await APIClient(timeoutInterval: 12)
                     .get("api/call-mode/status")
+                let previousReady = callModeStatus?.isReady == true
                 callModeStatus = status
                 if status.isBusy || status.isReady {
                     callModeError = nil
@@ -616,7 +627,16 @@ final class DashboardStore: ObservableObject {
                             title: "模块配置")
                     }
                 }
-                if status.isReady && callStatus.isActive && !audioRunning {
+                if CallAudioLifecyclePolicy.shouldAutoStartFromCallModePoll(
+                    modeReady: status.isReady,
+                    previousModeReady: previousReady,
+                    callActive: callStatus.isActive,
+                    hangupInFlight: callHangupInFlight,
+                    hangupSuppressed: hangupSuppressesAudioStart,
+                    moduleRouteStarted: audioModuleRouteStarted,
+                    activationInFlight: audioActivationTask != nil,
+                    currentAudioError: audioError
+                ) {
                     startAudio()
                 }
                 if !status.isBusy {
@@ -804,25 +824,62 @@ final class DashboardStore: ObservableObject {
     }
 
     /// 轮询通话状态（并入 2 秒刷新）
-    func pollCallStatus() {
+    func pollCallStatus(force: Bool = false) {
         guard case .running = backend.state else { return }
-        guard !callStatusRefreshInFlight else { return }
-        callStatusRefreshInFlight = true
-        Task {
-            defer { callStatusRefreshInFlight = false }
-            do {
-                let status: CallStatus = try await APIClient().get("api/call/status")
-                updateCallStatus(status)
-            } catch {
-                // 查询失败时标记未知状态，避免 UI 卡在旧状态
-                updateCallStatus(CallStatus(state: "unknown", number: callStatus.number, incoming: false, active: false))
+        if force {
+            callStatusGeneration &+= 1
+        }
+        guard !callStatusRefreshInFlight else {
+            if force {
+                callStatusRefreshPending = true
             }
+            return
+        }
+        callStatusRefreshInFlight = true
+        let expectedGeneration = callStatusGeneration
+        Task {
+            defer {
+                callStatusRefreshInFlight = false
+                if callStatusRefreshPending {
+                    callStatusRefreshPending = false
+                    pollCallStatus()
+                }
+            }
+            await fetchAndApplyCallStatus(expectedGeneration: expectedGeneration)
+        }
+    }
+
+    private func refreshCallStatusAfterMutation() async {
+        guard case .running = backend.state else { return }
+        callStatusGeneration &+= 1
+        callStatusRefreshPending = false
+        let expectedGeneration = callStatusGeneration
+        await fetchAndApplyCallStatus(expectedGeneration: expectedGeneration)
+    }
+
+    private func fetchAndApplyCallStatus(expectedGeneration: UInt64) async {
+        do {
+            let status: CallStatus = try await APIClient().get("api/call/status")
+            guard callStatusGeneration == expectedGeneration else { return }
+            updateCallStatus(status)
+        } catch {
+            guard callStatusGeneration == expectedGeneration else { return }
+            // 查询失败时标记未知状态，避免 UI 卡在旧状态
+            updateCallStatus(CallStatus(state: "unknown", number: callStatus.number, incoming: false, active: false))
         }
     }
 
     private func updateCallStatus(_ status: CallStatus) {
         let previous = callStatus
         callStatus = status
+        if CallAudioLifecyclePolicy.shouldReleaseHangupSuppression(
+            for: status,
+            hangingUpSessionID: hangingUpSessionID,
+            hangupInFlight: callHangupInFlight
+        ) {
+            hangupSuppressesAudioStart = false
+            hangingUpSessionID = nil
+        }
         if status.sessionID != previous.sessionID || !status.isActive || status.dtmfAvailable != true {
             cancelDTMF()
         }
@@ -837,11 +894,14 @@ final class DashboardStore: ObservableObject {
         }
         // 只有蜂窝通话真正进入 active 后才建立模块 D4/UAC 路由，避免拨号音、
         // 未接通呼叫或来电铃声提前占用模块音频设备。
-        if status.isActive && !previous.isActive {
+        if status.isActive && (!previous.isActive || (status.sessionID != nil && status.sessionID != previous.sessionID)) {
             startAudio()
         }
-        // 通话结束（非空闲 → 空闲）时清空来电信息
-        if status.isIdle && (previous.isActive || previous.state == "unknown" || previous.isIncoming) {
+        // 通话结束（非空闲 → 空闲）时清空来电信息并清理过时的准备期提示
+        if status.isIdle && !previous.isIdle {
+            if audioError == CallAudioLifecyclePolicy.preReadyAudioErrorMessage {
+                audioError = nil
+            }
             stopAudio()
             incomingAt = nil
             IncomingCallCard.shared.hide()
@@ -894,11 +954,15 @@ final class DashboardStore: ObservableObject {
         let trimmed = number.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         voiceError = nil
+        audioError = nil
+        hangupSuppressesAudioStart = false
+        hangingUpSessionID = nil
+        callStatusGeneration &+= 1
         Task {
             do {
                 let _: CallActionResult = try await APIClient().send(
                     "api/call/dial", body: CallDialRequest(number: trimmed))
-                pollCallStatus()
+                pollCallStatus(force: true)
             } catch {
                 voiceError = "拨号失败：\(error.localizedDescription)"
             }
@@ -916,12 +980,16 @@ final class DashboardStore: ObservableObject {
             return
         }
         voiceError = nil
+        audioError = nil
+        hangupSuppressesAudioStart = false
+        hangingUpSessionID = nil
+        callStatusGeneration &+= 1
         callAnswerInFlight = true
         Task {
             defer { callAnswerInFlight = false }
             do {
                 let _: CallActionResult = try await APIClient().send("api/call/answer")
-                pollCallStatus()
+                pollCallStatus(force: true)
             } catch {
                 voiceError = "接听失败：\(error.localizedDescription)"
             }
@@ -937,8 +1005,12 @@ final class DashboardStore: ObservableObject {
     func hangup() {
         guard !callHangupInFlight else { return }
         callHangupInFlight = true
+        hangupSuppressesAudioStart = true
+        hangingUpSessionID = callStatus.sessionID
+        callStatusGeneration &+= 1
         cancelDTMF()
         voiceError = nil
+        audioError = nil
         // 先停止主机 IO，模块侧路由由 /hangup 在 ATH 成功后清理，确保
         // voiceUSBTransition 不会让清理操作抢在挂断命令前面。
         let audioStop = stopAudio(stopModuleRoute: false)
@@ -950,13 +1022,20 @@ final class DashboardStore: ObservableObject {
                 if let warning = result.warning, !warning.isEmpty {
                     audioError = warning
                 }
-                pollCallStatus()
+                await refreshCallStatusAfterMutation()
             } catch {
-                // ATH 失败（可能通话已由对方结束）：刷新状态同步 UI
+                // ATH 失败（可能通话已由对方结束）：释放挂断抑制并刷新真实状态同步 UI
                 voiceError = "挂断失败：\(error.localizedDescription)"
-                pollCallStatus()
+                hangupSuppressesAudioStart = false
+                hangingUpSessionID = nil
+                await refreshCallStatusAfterMutation()
             }
         }
+    }
+
+    func dismissCallError() {
+        voiceError = nil
+        audioError = nil
     }
 
     /// Enqueue on the main actor at click time; one task sends the keys in order.
@@ -1011,9 +1090,10 @@ final class DashboardStore: ObservableObject {
     }
 
     private func startAudio() {
+        guard !callHangupInFlight, !hangupSuppressesAudioStart, callStatus.isActive else { return }
         guard audioActivationTask == nil, !audioModuleRouteStarted else { return }
         guard callModeStatus?.isReady == true else {
-            audioError = "通话已接通，但通话模式尚未就绪。请挂断后完成运行时准备。"
+            audioError = CallAudioLifecyclePolicy.preReadyAudioErrorMessage
             return
         }
         audioError = nil
@@ -1037,7 +1117,7 @@ final class DashboardStore: ObservableObject {
                     return
                 }
                 try Task.checkCancellation()
-                guard self.callStatus.isActive else { return }
+                guard self.callStatus.isActive, !self.callHangupInFlight, !self.hangupSuppressesAudioStart else { return }
                 let result: CallAudioStartResult = try await APIClient(timeoutInterval: 60)
                     .send("api/call/audio/start")
                 try Task.checkCancellation()
@@ -1046,7 +1126,7 @@ final class DashboardStore: ObservableObject {
                     return
                 }
                 try Task.checkCancellation()
-                guard self.callStatus.isActive else {
+                guard self.callStatus.isActive, !self.callHangupInFlight, !self.hangupSuppressesAudioStart else {
                     let _: CallAudioStopResult? = try? await APIClient(timeoutInterval: 20)
                         .send("api/call/audio/stop")
                     return
@@ -1060,6 +1140,15 @@ final class DashboardStore: ObservableObject {
                 // 避免两个清理请求与 ATH 竞争同一个 USB 过渡锁。
             } catch {
                 guard !Task.isCancelled, self.audioActivationID == activationID else { return }
+                if CallAudioLifecyclePolicy.isBenignAudioStartError(
+                    error,
+                    hangupInFlight: self.callHangupInFlight,
+                    hangupSuppressed: self.hangupSuppressesAudioStart
+                ) {
+                    self.audioRunning = false
+                    self.pollCallStatus(force: true)
+                    return
+                }
                 self.audioError = "通话音频启动失败：\(error.localizedDescription)"
                 self.audioRunning = false
             }

@@ -702,9 +702,23 @@ struct CallView: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
             }
+            Spacer(minLength: 8)
+            if !store.callStatus.isActive {
+                Button {
+                    store.dismissCallError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("关闭错误提示")
+                .accessibilityLabel("关闭错误提示")
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
     }
 
     private var operationalInspector: some View {
