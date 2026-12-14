@@ -130,6 +130,7 @@ private final class AppDependencies: ObservableObject {
         attentionStore = .shared
         updateChecker = .shared
         cliIntegration = CLIIntegrationManager()
+        AppDelegate.shared?.bindDashboardStore(store)
     }
 }
 
@@ -213,6 +214,7 @@ private struct MainAppContent: View {
 final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
     UNUserNotificationCenterDelegate, NSWindowDelegate
 {
+    static weak var shared: AppDelegate?
     @Published private(set) var menuBarPresentation = MenuBarPresentation.loading
     private weak var dashboardStore: DashboardStore?
     private var statusCancellables = Set<AnyCancellable>()
@@ -233,6 +235,11 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
         !AppRuntimeConfiguration.usesModernSceneLifecycle
         && AppLaunchMode.shouldLaunchSilently
 
+    override init() {
+        super.init()
+        AppDelegate.shared = self
+    }
+
     func applicationWillFinishLaunching(_ notification: Notification) {
         // 尽早声明后台运行（不显示 Dock 图标；Info.plist 已声明 LSUIElement 兜底）
         NSApp.setActivationPolicy(.accessory)
@@ -248,6 +255,9 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
         UNUserNotificationCenter.current().delegate = self
         // 打开应用即自动启动后端，退出应用时自动停止
         BackendProcess.shared.start()
+        if let store = DashboardStore.shared {
+            bindDashboardStore(store)
+        }
         Task {
             await UpdateChecker.shared.autoCheckIfNeeded()
         }
@@ -360,7 +370,7 @@ final class AppDelegate: NSObject, ObservableObject, NSApplicationDelegate,
             .receive(on: RunLoop.main)
             .sink { [weak store] _ in
                 Task { @MainActor [weak store] in
-                    store?.recoverNetworkAfterWake()
+                    store?.handleSystemWake()
                 }
             }
             .store(in: &statusCancellables)

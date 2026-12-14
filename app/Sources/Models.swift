@@ -683,6 +683,23 @@ struct CallAudioStopResult: Decodable {
     let stopped: Bool
 }
 
+/// POST /api/call/ims/check 的响应模型
+struct CallIMSCheckResult: Decodable, Equatable {
+    let checked: Bool
+    let healthy: Bool
+    let recovered: Bool
+    let action: String
+    let imsCID: Int?
+    let nasAligned: Bool?
+    let detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case checked, healthy, recovered, action, detail
+        case imsCID = "ims_cid"
+        case nasAligned = "nas_aligned"
+    }
+}
+
 struct CallAudioLifecyclePolicy {
     static let preReadyAudioErrorMessage = "通话已接通，但通话模式尚未就绪。请挂断后完成运行时准备。"
 

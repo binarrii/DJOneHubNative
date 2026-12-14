@@ -155,16 +155,21 @@ type app struct {
 	callPollInterval time.Duration
 	callCacheTTL     time.Duration
 
-	// 纯 VoLTE 待机 IMS 保活与测试可注入时钟/周期
+	// 纯 VoLTE 待机 IMS 健康守望与测试可注入时钟/周期
 	imsKeepaliveMu            sync.Mutex
 	lastCallActivityAt        time.Time
 	lastIMSKeepaliveAt        time.Time
+	lastIMSRecoveryAt         time.Time
+	nasAlignedEnumID          string
+	nasAlignedIMSI            string
 	imsKeepaliveNow           func() time.Time
 	imsKeepaliveTickInterval  time.Duration
-	imsKeepaliveIdleThreshold time.Duration
+	imsRecoveryCooldown       time.Duration
+	imsUnhealthyConfirmDelay  time.Duration
 	imsKeepaliveToggleDelay   time.Duration
 	imsKeepaliveVerifyTimeout time.Duration
 	imsKeepaliveVerifyStep    time.Duration
+	imsRadioReattachDelay     time.Duration
 
 	// USB AT 状态查询分级缓存
 	usbATStatusCache usbATStatusCache
@@ -1076,6 +1081,7 @@ func (a *app) routes() http.Handler {
 	mux.HandleFunc("POST /api/call/answer", a.callAnswer)
 	mux.HandleFunc("POST /api/call/hangup", a.callHangup)
 	mux.HandleFunc("POST /api/call/dtmf", a.callDTMF)
+	mux.HandleFunc("POST /api/call/ims/check", a.callIMSCheckAPI)
 	mux.HandleFunc("GET /api/call-mode/status", a.callModeStatusAPI)
 	mux.HandleFunc("POST /api/call-mode/enable", a.callModeEnableAPI)
 	mux.HandleFunc("POST /api/call-mode/download", a.callModeDownloadAPI)
@@ -1465,7 +1471,7 @@ func parseUSBATOperator(resp string) string {
 
 func firstNonZeroRegistration(responses ...string) int {
 	for _, resp := range responses {
-		re := regexp.MustCompile(`\+(?:CE)?REG:\s*\d+,(\d+)`)
+		re := regexp.MustCompile(`\+CE?REG:\s*\d+,(\d+)`)
 		match := re.FindStringSubmatch(resp)
 		if len(match) != 2 {
 			continue

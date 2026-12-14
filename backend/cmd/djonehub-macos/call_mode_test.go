@@ -1008,3 +1008,315 @@ func TestCallAudioStartReturnsCodedErrorsForLifecycleVsFailure(t *testing.T) {
 		})
 	}
 }
+
+func TestCallModeVoiceConfigurationNASOptionalFieldsAndPolicies(t *testing.T) {
+	if v, ok, err := parseCallModeCEMODE("AT+CEMODE?\r\n+CEMODE: 2\r\nOK"); err != nil || !ok || v != 2 {
+		t.Fatalf("parseCallModeCEMODE valid = (%d,%v,%v)", v, ok, err)
+	}
+	if _, ok, err := parseCallModeCEMODE("OK\r\n"); err != nil || ok {
+		t.Fatalf("parseCallModeCEMODE plain OK = (%v,%v), want (false,nil)", ok, err)
+	}
+	if _, ok, err := parseCallModeCEMODE("+CME ERROR: 4\r\n"); err != nil || ok {
+		t.Fatalf("parseCallModeCEMODE ERROR = (%v,%v), want (false,nil)", ok, err)
+	}
+	if _, _, err := parseCallModeCEMODE("+CEMODE: 5\r\nOK"); err == nil {
+		t.Fatal("parseCallModeCEMODE accepted out-of-range value 5")
+	}
+
+	if v, ok, err := parseCallModeCVMOD("AT+CVMOD?\r\n+CVMOD: 3\r\nOK"); err != nil || !ok || v != 3 {
+		t.Fatalf("parseCallModeCVMOD valid = (%d,%v,%v)", v, ok, err)
+	}
+	if _, ok, err := parseCallModeCVMOD("ERROR\r\n"); err != nil || ok {
+		t.Fatalf("parseCallModeCVMOD ERROR = (%v,%v), want (false,nil)", ok, err)
+	}
+	if _, _, err := parseCallModeCVMOD("+CVMOD: 9\r\nOK"); err == nil {
+		t.Fatal("parseCallModeCVMOD accepted out-of-range value 9")
+	}
+
+	if v, ok, err := parseCallModeServiceDomain("AT+QCFG=\"servicedomain\"\r\n+QCFG: \"servicedomain\",2\r\nOK"); err != nil || !ok || v != 2 {
+		t.Fatalf("parseCallModeServiceDomain valid = (%d,%v,%v)", v, ok, err)
+	}
+	if _, _, err := parseCallModeServiceDomain("+QCFG: \"servicedomain\",3\r\nOK"); err == nil {
+		t.Fatal("parseCallModeServiceDomain accepted out-of-range value 3")
+	}
+
+	// ready() 仅由 IMS/VoLTECapability/VoLTEDisabled 决定，不因可选 NAS 字段改变
+	baseCfg := callModeVoiceConfiguration{
+		IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0,
+		CEMODE: intPtr(2), CVMOD: intPtr(3), ServiceDomain: intPtr(2),
+	}
+	if !baseCfg.ready() {
+		t.Fatal("ready() must remain true regardless of optional NAS fields")
+	}
+	badCfg := baseCfg.clone()
+	badCfg.CEMODE = intPtr(4)
+	if err := badCfg.validate(); err == nil {
+		t.Fatal("validate() accepted CEMODE=4")
+	}
+
+	// 中国广电 46015 -> CEMODE=3, CVMOD=1, ServiceDomain=1
+	broadnet := desiredVoiceCentricNASModes("460151057900591", `+COPS: 0,2,"46015",7`, "+CREG: 0,0", baseCfg)
+	if *broadnet.CEMODE != 3 || *broadnet.CVMOD != 1 || *broadnet.ServiceDomain != 1 {
+		t.Fatalf("46015 target = cemode=%d cvmod=%d sd=%d, want 3/1/1", *broadnet.CEMODE, *broadnet.CVMOD, *broadnet.ServiceDomain)
+	}
+	// 非 46015 但 CREG=3（CS 拒绝）-> 同样走纯 PS 策略
+	csDenied := desiredVoiceCentricNASModes("405854000000001", `+COPS: 0,2,"405854",7`, "+CREG: 0,3", baseCfg)
+	if *csDenied.CEMODE != 3 || *csDenied.CVMOD != 1 || *csDenied.ServiceDomain != 1 {
+		t.Fatalf("CREG=3 target = cemode=%d cvmod=%d sd=%d, want 3/1/1", *csDenied.CEMODE, *csDenied.CVMOD, *csDenied.ServiceDomain)
+	}
+	// 双域运营商（中国移动 46000）-> 保留 CVMOD=3 与 ServiceDomain=2，避免破坏 SGs 短信
+	dualDomain := desiredVoiceCentricNASModes("460001234567890", `+COPS: 0,2,"46000",7`, "+CREG: 0,1", baseCfg)
+	if *dualDomain.CEMODE != 1 || *dualDomain.CVMOD != 3 || *dualDomain.ServiceDomain != 2 {
+		t.Fatalf("dual-domain target = cemode=%d cvmod=%d sd=%d, want 1/3/2", *dualDomain.CEMODE, *dualDomain.CVMOD, *dualDomain.ServiceDomain)
+	}
+	// 未返回可选字段时保持 nil
+	minimal := callModeVoiceConfiguration{IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0}
+	minimalTarget := desiredVoiceCentricNASModes("460151057900591", "", "+CREG: 0,3", minimal)
+	if minimalTarget.CEMODE != nil || minimalTarget.CVMOD != nil || minimalTarget.ServiceDomain != nil {
+		t.Fatalf("nil optional NAS fields should remain nil: %+v", minimalTarget)
+	}
+}
+
+func TestApplyCallModeVoiceConfigurationHandlesWritableAndReadOnlyCEMODE(t *testing.T) {
+	t.Run("tolerates read-only AT+CEMODE (+CME ERROR: 4) while verifying CVMOD and ServiceDomain", func(t *testing.T) {
+		cvmod := 3
+		sd := 2
+		application := &app{
+			atCommandHook: func(command string, _ time.Duration) (string, error) {
+				switch command {
+				case `AT+QCFG="ims"`:
+					return "+QCFG: \"ims\",1,1\r\nOK\r\n", nil
+				case `AT+QCFG="volte_disable"`:
+					return "+QCFG: \"volte/disable\",0\r\nOK\r\n", nil
+				case "AT+CEMODE?":
+					return "+CEMODE: 2\r\nOK\r\n", nil
+				case "AT+CEMODE=3":
+					return "+CME ERROR: 4\r\n", nil
+				case "AT+CVMOD?":
+					return fmt.Sprintf("+CVMOD: %d\r\nOK\r\n", cvmod), nil
+				case "AT+CVMOD=1":
+					cvmod = 1
+					return "OK\r\n", nil
+				case `AT+QCFG="servicedomain"`:
+					return fmt.Sprintf("+QCFG: \"servicedomain\",%d\r\nOK\r\n", sd), nil
+				case `AT+QCFG="servicedomain",1,1`:
+					sd = 1
+					return "OK\r\n", nil
+				default:
+					return "OK\r\n", nil
+				}
+			},
+		}
+		target := callModeVoiceConfiguration{
+			IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0,
+			CEMODE: intPtr(3), CVMOD: intPtr(1), ServiceDomain: intPtr(1),
+		}
+		cemodeUnsupported, changed, err := application.applyCallModeVoiceConfigurationDetailed(target)
+		if err != nil {
+			t.Fatalf("applyCallModeVoiceConfigurationDetailed failed: %v", err)
+		}
+		if !cemodeUnsupported || !changed {
+			t.Fatalf("cemodeUnsupported=%v changed=%v, want true/true", cemodeUnsupported, changed)
+		}
+	})
+
+	t.Run("verifies writable AT+CEMODE readback and rejects silent mismatch", func(t *testing.T) {
+		application := &app{
+			atCommandHook: func(command string, _ time.Duration) (string, error) {
+				switch command {
+				case `AT+QCFG="ims"`:
+					return "+QCFG: \"ims\",1,1\r\nOK\r\n", nil
+				case `AT+QCFG="volte_disable"`:
+					return "+QCFG: \"volte/disable\",0\r\nOK\r\n", nil
+				case "AT+CEMODE?":
+					return "+CEMODE: 2\r\nOK\r\n", nil
+				case "AT+CEMODE=3":
+					// 假装返回 OK，但回读依然是 2，必须触发回读不一致错误
+					return "OK\r\n", nil
+				default:
+					return "OK\r\n", nil
+				}
+			},
+		}
+		target := callModeVoiceConfiguration{
+			IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0,
+			CEMODE: intPtr(3),
+		}
+		if err := application.applyCallModeVoiceConfiguration(target); err == nil {
+			t.Fatal("expected read-back mismatch error when accepted AT+CEMODE=3 read back 2")
+		}
+	})
+}
+
+func TestRunCallModeEnableReadOnlyCEMODERecoversADBAndSkipsUnnecessaryReboot(t *testing.T) {
+	t.Run("submits QADBKEY during needs_interface_recovery even when read-only CEMODE differs", func(t *testing.T) {
+		var mu sync.Mutex
+		enumID := "0x2122000:0x1001"
+		rebooted := false
+		sawQADBKey := false
+
+		application := &app{
+			dataDir:                    t.TempDir(),
+			adbReenumerationSettleWait: 10 * time.Millisecond,
+			callModeRebootVerifyWait:   200 * time.Millisecond,
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				return "OK\r\n", nil
+			},
+			atCommandHook: func(command string, timeout time.Duration) (string, error) {
+				switch {
+				case command == "AT+CEMODE?":
+					return "+CEMODE: 0\r\nOK\r\n", nil
+				case strings.HasPrefix(command, "AT+CEMODE="):
+					return "+CME ERROR: 4\r\n", nil
+				case command == "AT+CVMOD?":
+					return "+CVMOD: 1\r\nOK\r\n", nil
+				case command == `AT+QCFG="servicedomain"`:
+					return "+QCFG: \"servicedomain\",1\r\nOK\r\n", nil
+				case command == "AT+CIMI":
+					return "460151057900591\r\nOK\r\n", nil
+				case command == "AT+COPS?":
+					return "+COPS: 0,2,\"46015\",7\r\nOK\r\n", nil
+				case command == "AT+CREG?":
+					return "+CREG: 0,0\r\nOK\r\n", nil
+				case strings.HasPrefix(command, `AT+QADBKEY="`):
+					mu.Lock()
+					sawQADBKey = true
+					mu.Unlock()
+					return "OK\r\n", nil
+				case command == "AT+CFUN=1,1":
+					mu.Lock()
+					rebooted = true
+					enumID = "0x2122000:0x2002"
+					mu.Unlock()
+					return "OK\r\n", nil
+				default:
+					return readyTestATResponder(command, timeout)
+				}
+			},
+			usbDiscoverHook: func() *usbDeviceStatus {
+				mu.Lock()
+				currentEnum := enumID
+				mu.Unlock()
+				return &usbDeviceStatus{
+					VendorID:      "2ca3",
+					ProductID:     "4006",
+					LocationID:    "0x2122000",
+					EnumerationID: currentEnum,
+					Interfaces:    []usbInterfaceStatus{{Number: 2, Class: 255}, {Number: 6, Class: 255}},
+				}
+			},
+			adbProbeHook: func() error {
+				mu.Lock()
+				ok := rebooted
+				mu.Unlock()
+				if ok {
+					return nil
+				}
+				return errors.New("ADB timeout")
+			},
+		}
+
+		application.runCallModeEnable(true)
+		mu.Lock()
+		gotKey := sawQADBKey
+		gotReboot := rebooted
+		mu.Unlock()
+		if !gotKey || !gotReboot {
+			t.Fatalf("expected QADBKEY and reboot during interface recovery with read-only CEMODE, got key=%v reboot=%v status=%+v",
+				gotKey, gotReboot, application.callModeSnapshot())
+		}
+	})
+
+	t.Run("skips reboot when ADB is healthy and only read-only CEMODE differs", func(t *testing.T) {
+		var sawReboot atomic.Bool
+		application := &app{
+			dataDir: t.TempDir(),
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				return "OK\r\n", nil
+			},
+			atCommandHook: func(command string, timeout time.Duration) (string, error) {
+				switch {
+				case command == "AT+CEMODE?":
+					return "+CEMODE: 0\r\nOK\r\n", nil
+				case strings.HasPrefix(command, "AT+CEMODE="):
+					return "+CME ERROR: 4\r\n", nil
+				case command == "AT+CVMOD?":
+					return "+CVMOD: 1\r\nOK\r\n", nil
+				case command == `AT+QCFG="servicedomain"`:
+					return "+QCFG: \"servicedomain\",1\r\nOK\r\n", nil
+				case command == "AT+CIMI":
+					return "460151057900591\r\nOK\r\n", nil
+				case command == "AT+COPS?":
+					return "+COPS: 0,2,\"46015\",7\r\nOK\r\n", nil
+				case command == "AT+CREG?":
+					return "+CREG: 0,0\r\nOK\r\n", nil
+				case command == "AT+CFUN=1,1":
+					sawReboot.Store(true)
+					return "OK\r\n", nil
+				default:
+					return readyTestATResponder(command, timeout)
+				}
+			},
+			usbDiscoverHook: func() *usbDeviceStatus {
+				return &usbDeviceStatus{
+					VendorID:      "2ca3",
+					ProductID:     "4006",
+					LocationID:    "0x2122000",
+					EnumerationID: "0x2122000:0x1001",
+					Interfaces:    []usbInterfaceStatus{{Number: 2, Class: 255}, {Number: 6, Class: 255}},
+				}
+			},
+			adbProbeHook: func() error { return nil },
+		}
+
+		application.runCallModeEnable(false)
+		if sawReboot.Load() {
+			t.Fatal("must NOT reboot modem when ADB is healthy and only read-only CEMODE differed")
+		}
+		if got := application.callModeSnapshot().State; got != "needs_download" {
+			t.Fatalf("expected finishCallModeAfterUSB -> needs_download, got %q", got)
+		}
+	})
+
+	t.Run("preserves pure-PS NAS config when SIM/carrier cannot be identified during enable", func(t *testing.T) {
+		var sawOverwrite atomic.Bool
+		application := &app{
+			dataDir: t.TempDir(),
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				return "OK\r\n", nil
+			},
+			atCommandHook: func(command string, timeout time.Duration) (string, error) {
+				switch {
+				case command == "AT+CEMODE?":
+					return "+CEMODE: 0\r\nOK\r\n", nil
+				case command == "AT+CVMOD?":
+					return "+CVMOD: 1\r\nOK\r\n", nil
+				case command == `AT+QCFG="servicedomain"`:
+					return "+QCFG: \"servicedomain\",1\r\nOK\r\n", nil
+				case command == "AT+CIMI", command == "AT+COPS?", command == "AT+CREG?":
+					return "ERROR\r\n", nil
+				case strings.HasPrefix(command, "AT+CVMOD="), strings.HasPrefix(command, `AT+QCFG="servicedomain",`):
+					sawOverwrite.Store(true)
+					return "OK\r\n", nil
+				default:
+					return readyTestATResponder(command, timeout)
+				}
+			},
+			usbDiscoverHook: func() *usbDeviceStatus {
+				return &usbDeviceStatus{
+					VendorID:      "2ca3",
+					ProductID:     "4006",
+					LocationID:    "0x2122000",
+					EnumerationID: "0x2122000:0x1001",
+					Interfaces:    []usbInterfaceStatus{{Number: 2, Class: 255}, {Number: 6, Class: 255}},
+				}
+			},
+			adbProbeHook: func() error { return nil },
+		}
+
+		application.runCallModeEnable(false)
+		if sawOverwrite.Load() {
+			t.Fatal("must NOT overwrite pure-PS CVMOD/ServiceDomain when SIM/carrier is unreadable")
+		}
+	})
+}

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -358,4 +359,184 @@ func TestCallModeBackupDeleteRequiresConfirmationAndIdleOperation(t *testing.T) 
 	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("deleted backup still exists: %v", err)
 	}
+}
+
+func TestCallModeBackupRoundTripPreservesOptionalNASFieldsAndIMEILookup(t *testing.T) {
+	application := &app{dataDir: t.TempDir()}
+	backup := testCallModeBackup()
+	backup.Voice.CEMODE = intPtr(2)
+	backup.Voice.CVMOD = intPtr(3)
+	backup.Voice.ServiceDomain = intPtr(2)
+
+	if application.hasCallModeBackupForIMEI(backup.Module.IMEI) {
+		t.Fatal("empty backup directory unexpectedly reported existing backup")
+	}
+
+	path, err := writeCallModeUSBBackup(application.callModeBackupDirectory(), backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !application.hasCallModeBackupForIMEI(backup.Module.IMEI) {
+		t.Fatal("hasCallModeBackupForIMEI did not find saved SchemaVersion 3 backup")
+	}
+	if application.hasCallModeBackupForIMEI("860000000000999") {
+		t.Fatal("hasCallModeBackupForIMEI matched wrong IMEI")
+	}
+
+	payload, _, err := readCallModeBackupFile(application.callModeBackupDirectory(), filepath.Base(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decoded, err := decodeCallModeUSBBackup(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decoded.Voice == nil || decoded.Voice.CEMODE == nil || *decoded.Voice.CEMODE != 2 ||
+		decoded.Voice.CVMOD == nil || *decoded.Voice.CVMOD != 3 ||
+		decoded.Voice.ServiceDomain == nil || *decoded.Voice.ServiceDomain != 2 {
+		t.Fatalf("decoded NAS fields lost: %+v", decoded.Voice)
+	}
+
+	invalid := testCallModeBackup()
+	invalid.Voice.CVMOD = intPtr(7)
+	if err := validateCallModeUSBBackup(invalid, true); err == nil {
+		t.Fatal("invalid CVMOD=7 backup unexpectedly accepted")
+	}
+}
+
+func TestRunCallModeRestoreReadOnlyCEMODEToleratesAndSkipsUnnecessaryReboot(t *testing.T) {
+	t.Run("restores CVMOD and ServiceDomain while tolerating read-only CEMODE (+CME ERROR: 4)", func(t *testing.T) {
+		dataDir := t.TempDir()
+		backup := testCallModeBackup()
+		backup.USB.Flags = []int{1, 1, 1, 1, 1, 1, 1}
+		backup.RestoreCommand = backup.USB.command()
+		backup.Voice = &callModeVoiceConfiguration{
+			IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0,
+			CEMODE: intPtr(2), CVMOD: intPtr(3), ServiceDomain: intPtr(2),
+		}
+		path, err := writeCallModeUSBBackup(filepath.Join(dataDir, "module-backups"), backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		cvmod := 1
+		sd := 1
+		rebooted := false
+		application := &app{
+			dataDir: dataDir,
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				return "OK\r\n", nil
+			},
+			atCommandHook: func(command string, _ time.Duration) (string, error) {
+				switch command {
+				case "AT+CGSN":
+					return backup.Module.IMEI + "\r\nOK\r\n", nil
+				case "ATI":
+					return backup.Module.Firmware + "\r\nOK\r\n", nil
+				case `AT+QCFG="USBCFG"`:
+					return "+QCFG: \"usbcfg\",0x2CA3,0x4006,1,1,1,1,1,1,1\r\nOK\r\n", nil
+				case `AT+QCFG="ims"`:
+					return "+QCFG: \"ims\",1,1\r\nOK\r\n", nil
+				case `AT+QCFG="volte_disable"`:
+					return "+QCFG: \"volte/disable\",0\r\nOK\r\n", nil
+				case "AT+CEMODE?":
+					return "+CEMODE: 0\r\nOK\r\n", nil
+				case "AT+CEMODE=2":
+					return "+CME ERROR: 4\r\n", nil
+				case "AT+CVMOD?":
+					return fmt.Sprintf("+CVMOD: %d\r\nOK\r\n", cvmod), nil
+				case "AT+CVMOD=3":
+					cvmod = 3
+					return "OK\r\n", nil
+				case `AT+QCFG="servicedomain"`:
+					return fmt.Sprintf("+QCFG: \"servicedomain\",%d\r\nOK\r\n", sd), nil
+				case `AT+QCFG="servicedomain",2,1`:
+					sd = 2
+					return "OK\r\n", nil
+				case "AT+CFUN=1,1":
+					rebooted = true
+					return "OK\r\n", nil
+				default:
+					return "OK\r\n", nil
+				}
+			},
+			adbProbeHook: func() error { return nil },
+		}
+
+		application.runCallModeRestore(filepath.Base(path))
+		snap := application.callModeSnapshot()
+		if !rebooted || snap.LastRestore == nil || !snap.LastRestore.Changed {
+			t.Fatalf("expected restore with CVMOD/ServiceDomain change to succeed, got rebooted=%v status=%+v", rebooted, snap)
+		}
+		if cvmod != 3 || sd != 2 {
+			t.Fatalf("restored cvmod=%d sd=%d, want 3/2", cvmod, sd)
+		}
+	})
+
+	t.Run("skips reboot when only read-only CEMODE differs from backup", func(t *testing.T) {
+		dataDir := t.TempDir()
+		backup := testCallModeBackup()
+		backup.USB.Flags = []int{1, 1, 1, 1, 1, 1, 1}
+		backup.RestoreCommand = backup.USB.command()
+		backup.Voice = &callModeVoiceConfiguration{
+			IMS: 1, VoLTECapability: 1, VoLTEDisabled: 0,
+			CEMODE: intPtr(2), CVMOD: intPtr(3), ServiceDomain: intPtr(2),
+		}
+		path, err := writeCallModeUSBBackup(filepath.Join(dataDir, "module-backups"), backup)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		rebooted := false
+		application := &app{
+			dataDir: dataDir,
+			callCommand: func(command, _ string, _ time.Duration, _ func() error) (string, error) {
+				return "OK\r\n", nil
+			},
+			atCommandHook: func(command string, _ time.Duration) (string, error) {
+				switch command {
+				case "AT+CGSN":
+					return backup.Module.IMEI + "\r\nOK\r\n", nil
+				case "ATI":
+					return backup.Module.Firmware + "\r\nOK\r\n", nil
+				case `AT+QCFG="USBCFG"`:
+					return "+QCFG: \"usbcfg\",0x2CA3,0x4006,1,1,1,1,1,1,1\r\nOK\r\n", nil
+				case `AT+QCFG="ims"`:
+					return "+QCFG: \"ims\",1,1\r\nOK\r\n", nil
+				case `AT+QCFG="volte_disable"`:
+					return "+QCFG: \"volte/disable\",0\r\nOK\r\n", nil
+				case "AT+CEMODE?":
+					return "+CEMODE: 0\r\nOK\r\n", nil
+				case "AT+CEMODE=2":
+					return "+CME ERROR: 4\r\n", nil
+				case "AT+CVMOD?":
+					return "+CVMOD: 3\r\nOK\r\n", nil
+				case `AT+QCFG="servicedomain"`:
+					return "+QCFG: \"servicedomain\",2\r\nOK\r\n", nil
+				case "AT+CFUN=1,1":
+					rebooted = true
+					return "OK\r\n", nil
+				default:
+					return "OK\r\n", nil
+				}
+			},
+			adbProbeHook: func() error { return nil },
+		}
+
+		application.runCallModeRestore(filepath.Base(path))
+		snap := application.callModeSnapshot()
+		if rebooted {
+			t.Fatal("must NOT reboot modem when only read-only CEMODE differed during restore")
+		}
+		if snap.LastRestore == nil || snap.LastRestore.Changed {
+			t.Fatalf("expected LastRestore.Changed=false, got %+v", snap.LastRestore)
+		}
+		backups, err := application.listCallModeUSBBackups()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(backups) != 1 {
+			t.Fatalf("expected redundant safety backup to be removed, got %d backups", len(backups))
+		}
+	})
 }

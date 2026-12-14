@@ -59,9 +59,49 @@ type callModeDownloadSource struct {
 }
 
 type callModeVoiceConfiguration struct {
-	IMS             int `json:"ims"`
-	VoLTECapability int `json:"volte_capability"`
-	VoLTEDisabled   int `json:"volte_disabled"`
+	IMS             int  `json:"ims"`
+	VoLTECapability int  `json:"volte_capability"`
+	VoLTEDisabled   int  `json:"volte_disabled"`
+	CEMODE          *int `json:"cemode,omitempty"`
+	CVMOD           *int `json:"cvmod,omitempty"`
+	ServiceDomain   *int `json:"service_domain,omitempty"`
+}
+
+func intPtr(value int) *int {
+	v := value
+	return &v
+}
+
+func cloneIntPtr(value *int) *int {
+	if value == nil {
+		return nil
+	}
+	return intPtr(*value)
+}
+
+func optionalIntMatches(actual, target *int) bool {
+	if target == nil || actual == nil {
+		return true
+	}
+	return *actual == *target
+}
+
+func formatOptionalInt(value *int) string {
+	if value == nil {
+		return "n/a"
+	}
+	return strconv.Itoa(*value)
+}
+
+func (c callModeVoiceConfiguration) clone() callModeVoiceConfiguration {
+	return callModeVoiceConfiguration{
+		IMS:             c.IMS,
+		VoLTECapability: c.VoLTECapability,
+		VoLTEDisabled:   c.VoLTEDisabled,
+		CEMODE:          cloneIntPtr(c.CEMODE),
+		CVMOD:           cloneIntPtr(c.CVMOD),
+		ServiceDomain:   cloneIntPtr(c.ServiceDomain),
+	}
 }
 
 func (c callModeVoiceConfiguration) validate() error {
@@ -74,6 +114,15 @@ func (c callModeVoiceConfiguration) validate() error {
 	if c.VoLTEDisabled != 0 && c.VoLTEDisabled != 1 {
 		return fmt.Errorf("VoLTE 开关值 %d 无效", c.VoLTEDisabled)
 	}
+	if c.CEMODE != nil && (*c.CEMODE < 0 || *c.CEMODE > 3) {
+		return fmt.Errorf("CEMODE 值 %d 无效", *c.CEMODE)
+	}
+	if c.CVMOD != nil && (*c.CVMOD < 0 || *c.CVMOD > 3) {
+		return fmt.Errorf("CVMOD 值 %d 无效", *c.CVMOD)
+	}
+	if c.ServiceDomain != nil && (*c.ServiceDomain < 0 || *c.ServiceDomain > 2) {
+		return fmt.Errorf("ServiceDomain 值 %d 无效", *c.ServiceDomain)
+	}
 	return nil
 }
 
@@ -82,7 +131,23 @@ func (c callModeVoiceConfiguration) ready() bool {
 }
 
 func (c callModeVoiceConfiguration) sameWritableValues(other callModeVoiceConfiguration) bool {
-	return c.IMS == other.IMS && c.VoLTEDisabled == other.VoLTEDisabled
+	return c.sameWritableValuesWithOptions(other, true)
+}
+
+func (c callModeVoiceConfiguration) sameWritableValuesWithOptions(other callModeVoiceConfiguration, compareCEMODE bool) bool {
+	if c.IMS != other.IMS || c.VoLTEDisabled != other.VoLTEDisabled {
+		return false
+	}
+	if !optionalIntMatches(c.CVMOD, other.CVMOD) {
+		return false
+	}
+	if !optionalIntMatches(c.ServiceDomain, other.ServiceDomain) {
+		return false
+	}
+	if compareCEMODE && !optionalIntMatches(c.CEMODE, other.CEMODE) {
+		return false
+	}
+	return true
 }
 
 var callModeDownloadSources = []callModeDownloadSource{
@@ -316,6 +381,157 @@ func parseCallModeVoLTEDisabled(response string) (int, error) {
 	return 0, errors.New("模块没有返回可识别的 VoLTE 开关")
 }
 
+func parseCallModeCEMODE(response string) (int, bool, error) {
+	if callModeATResponseIsError(response) {
+		return 0, false, nil
+	}
+	normalized := strings.ReplaceAll(response, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		line = strings.TrimSpace(line)
+		lower := strings.ToLower(line)
+		marker := "+cemode:"
+		index := strings.Index(lower, marker)
+		if index < 0 {
+			continue
+		}
+		raw := strings.TrimSpace(line[index+len(marker):])
+		if comma := strings.Index(raw, ","); comma >= 0 {
+			raw = strings.TrimSpace(raw[:comma])
+		}
+		value, parseErr := strconv.ParseInt(raw, 10, 32)
+		if parseErr != nil {
+			return 0, false, fmt.Errorf("解析 CEMODE 配置：%w", parseErr)
+		}
+		v := int(value)
+		if v < 0 || v > 3 {
+			return 0, false, fmt.Errorf("CEMODE 值 %d 无效", v)
+		}
+		return v, true, nil
+	}
+	return 0, false, nil
+}
+
+func parseCallModeCVMOD(response string) (int, bool, error) {
+	if callModeATResponseIsError(response) {
+		return 0, false, nil
+	}
+	normalized := strings.ReplaceAll(response, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		line = strings.TrimSpace(line)
+		lower := strings.ToLower(line)
+		marker := "+cvmod:"
+		index := strings.Index(lower, marker)
+		if index < 0 {
+			continue
+		}
+		raw := strings.TrimSpace(line[index+len(marker):])
+		if comma := strings.Index(raw, ","); comma >= 0 {
+			raw = strings.TrimSpace(raw[:comma])
+		}
+		value, parseErr := strconv.ParseInt(raw, 10, 32)
+		if parseErr != nil {
+			return 0, false, fmt.Errorf("解析 CVMOD 配置：%w", parseErr)
+		}
+		v := int(value)
+		if v < 0 || v > 3 {
+			return 0, false, fmt.Errorf("CVMOD 值 %d 无效", v)
+		}
+		return v, true, nil
+	}
+	return 0, false, nil
+}
+
+func parseCallModeServiceDomain(response string) (int, bool, error) {
+	if callModeATResponseIsError(response) {
+		return 0, false, nil
+	}
+	normalized := strings.ReplaceAll(response, "\r", "\n")
+	for _, line := range strings.Split(normalized, "\n") {
+		line = strings.TrimSpace(line)
+		lower := strings.ToLower(line)
+		marker := `+qcfg: "servicedomain",`
+		index := strings.Index(lower, marker)
+		if index < 0 {
+			continue
+		}
+		raw := strings.TrimSpace(line[index+len(marker):])
+		if comma := strings.Index(raw, ","); comma >= 0 {
+			raw = strings.TrimSpace(raw[:comma])
+		}
+		value, parseErr := strconv.ParseInt(raw, 10, 32)
+		if parseErr != nil {
+			return 0, false, fmt.Errorf("解析 ServiceDomain 配置：%w", parseErr)
+		}
+		v := int(value)
+		if v < 0 || v > 2 {
+			return 0, false, fmt.Errorf("ServiceDomain 值 %d 无效", v)
+		}
+		return v, true, nil
+	}
+	return 0, false, nil
+}
+
+func extractCOPSPLMN(copsResp string) string {
+	for _, line := range splitATLines(copsResp) {
+		upper := strings.ToUpper(line)
+		if !strings.HasPrefix(upper, "+COPS:") {
+			continue
+		}
+		firstQuote := strings.Index(line, `"`)
+		if firstQuote < 0 {
+			continue
+		}
+		rest := line[firstQuote+1:]
+		secondQuote := strings.Index(rest, `"`)
+		if secondQuote < 0 {
+			continue
+		}
+		return strings.TrimSpace(rest[:secondQuote])
+	}
+	return ""
+}
+
+func isPurePSVoLTECarrier(imsi, copsResp, cregResp string) bool {
+	trimmedIMSI := strings.TrimSpace(imsi)
+	if strings.HasPrefix(trimmedIMSI, "46015") {
+		return true
+	}
+	if extractCOPSPLMN(copsResp) == "46015" {
+		return true
+	}
+	return firstNonZeroRegistration(cregResp) == 3
+}
+
+// desiredVoiceCentricNASModes 根据当前卡/网络是否纯 PS VoLTE（如中国广电 46015 或 CREG=3 CS 拒绝），
+// 返回目标 NAS 语音/域配置：
+//   - 纯 PS VoLTE：CEMODE=3（EPS-only Voice-centric，固件支持写入时生效）、CVMOD=1（仅 IMS PS 语音）、ServiceDomain=1（PS_ONLY）
+//   - 双域运营商：CEMODE=1（CS/PS Voice-centric）、CVMOD=3（IMS 优先、CS 备选）、ServiceDomain=2（CS_AND_PS），避免破坏 SGs 短信与 CSFB
+func desiredVoiceCentricNASModes(imsi, copsResp, cregResp string, current callModeVoiceConfiguration) callModeVoiceConfiguration {
+	target := current.clone()
+	if isPurePSVoLTECarrier(imsi, copsResp, cregResp) {
+		if current.CEMODE != nil {
+			target.CEMODE = intPtr(3)
+		}
+		if current.CVMOD != nil {
+			target.CVMOD = intPtr(1)
+		}
+		if current.ServiceDomain != nil {
+			target.ServiceDomain = intPtr(1)
+		}
+		return target
+	}
+	if current.CEMODE != nil {
+		target.CEMODE = intPtr(1)
+	}
+	if current.CVMOD != nil {
+		target.CVMOD = intPtr(3)
+	}
+	if current.ServiceDomain != nil {
+		target.ServiceDomain = intPtr(2)
+	}
+	return target
+}
+
 func (a *app) readCallModeVoiceConfiguration() (callModeVoiceConfiguration, error) {
 	imsResponse, err := a.runATCommand(`AT+QCFG="ims"`, 5*time.Second)
 	if err != nil {
@@ -338,19 +554,39 @@ func (a *app) readCallModeVoiceConfiguration() (callModeVoiceConfiguration, erro
 		VoLTECapability: capability,
 		VoLTEDisabled:   volteDisabled,
 	}
+	if cemodeResponse, cemodeErr := a.runATCommand("AT+CEMODE?", 3*time.Second); cemodeErr == nil {
+		if value, ok, parseErr := parseCallModeCEMODE(cemodeResponse); parseErr == nil && ok {
+			configuration.CEMODE = intPtr(value)
+		}
+	}
+	if cvmodResponse, cvmodErr := a.runATCommand("AT+CVMOD?", 3*time.Second); cvmodErr == nil {
+		if value, ok, parseErr := parseCallModeCVMOD(cvmodResponse); parseErr == nil && ok {
+			configuration.CVMOD = intPtr(value)
+		}
+	}
+	if sdResponse, sdErr := a.runATCommand(`AT+QCFG="servicedomain"`, 3*time.Second); sdErr == nil {
+		if value, ok, parseErr := parseCallModeServiceDomain(sdResponse); parseErr == nil && ok {
+			configuration.ServiceDomain = intPtr(value)
+		}
+	}
 	return configuration, configuration.validate()
 }
 
 func (a *app) applyCallModeVoiceConfiguration(target callModeVoiceConfiguration) error {
+	_, _, err := a.applyCallModeVoiceConfigurationDetailed(target)
+	return err
+}
+
+func (a *app) applyCallModeVoiceConfigurationDetailed(target callModeVoiceConfiguration) (cemodeUnsupported bool, changed bool, err error) {
 	if err := target.validate(); err != nil {
-		return err
+		return false, false, err
 	}
 	current, err := a.readCallModeVoiceConfiguration()
 	if err != nil {
-		return err
+		return false, false, err
 	}
 	if current.VoLTECapability != 1 || target.VoLTECapability != 1 {
-		return errors.New("当前模块没有报告可用的 VoLTE 能力")
+		return false, false, errors.New("当前模块没有报告可用的 VoLTE 能力")
 	}
 	if current.VoLTEDisabled != target.VoLTEDisabled {
 		response, commandErr := a.runATCommand(
@@ -358,8 +594,9 @@ func (a *app) applyCallModeVoiceConfiguration(target callModeVoiceConfiguration)
 			8*time.Second,
 		)
 		if !a.callModeATCommandAccepted(response, commandErr) {
-			return fmt.Errorf("模块拒绝更新 VoLTE 开关：%s", firstCallModeDetail(commandErr, response))
+			return false, changed, fmt.Errorf("模块拒绝更新 VoLTE 开关：%s", firstCallModeDetail(commandErr, response))
 		}
+		changed = true
 	}
 	if current.IMS != target.IMS {
 		response, commandErr := a.runATCommand(
@@ -367,22 +604,68 @@ func (a *app) applyCallModeVoiceConfiguration(target callModeVoiceConfiguration)
 			8*time.Second,
 		)
 		if !a.callModeATCommandAccepted(response, commandErr) {
-			return fmt.Errorf("模块拒绝更新 IMS 配置：%s", firstCallModeDetail(commandErr, response))
+			return false, changed, fmt.Errorf("模块拒绝更新 IMS 配置：%s", firstCallModeDetail(commandErr, response))
+		}
+		changed = true
+	}
+	if target.CVMOD != nil && current.CVMOD != nil && *current.CVMOD != *target.CVMOD {
+		response, commandErr := a.runATCommand(
+			fmt.Sprintf("AT+CVMOD=%d", *target.CVMOD),
+			8*time.Second,
+		)
+		if !a.callModeATCommandAccepted(response, commandErr) {
+			return false, changed, fmt.Errorf("模块拒绝更新 CVMOD 语音域配置：%s", firstCallModeDetail(commandErr, response))
+		}
+		changed = true
+	}
+	if target.ServiceDomain != nil && current.ServiceDomain != nil && *current.ServiceDomain != *target.ServiceDomain {
+		response, commandErr := a.runATCommand(
+			fmt.Sprintf(`AT+QCFG="servicedomain",%d,1`, *target.ServiceDomain),
+			8*time.Second,
+		)
+		if !a.callModeATCommandAccepted(response, commandErr) {
+			return false, changed, fmt.Errorf("模块拒绝更新 ServiceDomain 服务域配置：%s", firstCallModeDetail(commandErr, response))
+		}
+		changed = true
+	}
+	if target.CEMODE != nil && current.CEMODE != nil && *current.CEMODE != *target.CEMODE {
+		response, commandErr := a.runATCommand(
+			fmt.Sprintf("AT+CEMODE=%d", *target.CEMODE),
+			8*time.Second,
+		)
+		if a.callModeATCommandAccepted(response, commandErr) {
+			changed = true
+		} else if commandErr == nil && callModeATResponseIsError(response) {
+			// QDC507GLEFM21 等固件将 AT+CEMODE 视为只读映射（返回 +CME ERROR: 4 或 ERROR），
+			// 不得因此阻断通话模式启用/还原；继续由 CVMOD 与 servicedomain 生效。
+			cemodeUnsupported = true
+			log.Printf("call mode: AT+CEMODE=%d rejected by firmware (%s); continuing without direct CEMODE write",
+				*target.CEMODE, strings.TrimSpace(response))
+		} else {
+			return false, changed, fmt.Errorf("更新 CEMODE 失败：%s", firstCallModeDetail(commandErr, response))
 		}
 	}
 	actual, err := a.readCallModeVoiceConfiguration()
 	if err != nil {
-		return err
+		return cemodeUnsupported, changed, err
 	}
-	if !actual.sameWritableValues(target) || actual.VoLTECapability != target.VoLTECapability {
-		return fmt.Errorf(
-			"IMS/VoLTE 回读不一致：IMS=%d、VoLTE capability=%d、volte_disabled=%d",
+	cvmodOK := target.CVMOD == nil || current.CVMOD == nil || (actual.CVMOD != nil && *actual.CVMOD == *target.CVMOD)
+	sdOK := target.ServiceDomain == nil || current.ServiceDomain == nil || (actual.ServiceDomain != nil && *actual.ServiceDomain == *target.ServiceDomain)
+	cemodeOK := cemodeUnsupported || target.CEMODE == nil || current.CEMODE == nil || (actual.CEMODE != nil && *actual.CEMODE == *target.CEMODE)
+	if !actual.sameWritableValuesWithOptions(target, !cemodeUnsupported) ||
+		actual.VoLTECapability != target.VoLTECapability ||
+		!cvmodOK || !sdOK || !cemodeOK {
+		return cemodeUnsupported, changed, fmt.Errorf(
+			"IMS/VoLTE 回读不一致：IMS=%d、VoLTE capability=%d、volte_disabled=%d、cemode=%s、cvmod=%s、service_domain=%s",
 			actual.IMS,
 			actual.VoLTECapability,
 			actual.VoLTEDisabled,
+			formatOptionalInt(actual.CEMODE),
+			formatOptionalInt(actual.CVMOD),
+			formatOptionalInt(actual.ServiceDomain),
 		)
 	}
-	return nil
+	return cemodeUnsupported, changed, nil
 }
 
 func (a *app) submitCallModeADBAuthorization() error {
@@ -785,16 +1068,27 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 		)
 		return
 	}
-	targetVoice := originalVoice
+	targetVoice := originalVoice.clone()
+	if originalVoice.CEMODE != nil || originalVoice.CVMOD != nil || originalVoice.ServiceDomain != nil {
+		cimiResp, _ := a.runATCommand("AT+CIMI", 3*time.Second)
+		copsResp, _ := a.runATCommand("AT+COPS?", 3*time.Second)
+		cregResp, _ := a.runATCommand("AT+CREG?", 3*time.Second)
+		imsi := parseUSBATIMSI(cimiResp)
+		if imsi != "" || extractCOPSPLMN(copsResp) != "" || firstNonZeroRegistration(cregResp) == 3 {
+			targetVoice = desiredVoiceCentricNASModes(imsi, copsResp, cregResp, originalVoice)
+		}
+	}
 	targetVoice.IMS = 1
 	targetVoice.VoLTEDisabled = 0
 	usbNeedsChange := !original.equal(target)
 	voiceNeedsChange := !originalVoice.sameWritableValues(targetVoice)
 	forceRecoveryReboot := false
-	if !usbNeedsChange && !voiceNeedsChange {
+	if !usbNeedsChange && originalVoice.ready() {
 		if adbErr := a.probeModuleADB(); adbErr == nil {
-			a.finishCallModeAfterUSB("")
-			return
+			if !voiceNeedsChange {
+				a.finishCallModeAfterUSB("")
+				return
+			}
 		} else {
 			forceRecoveryReboot = true
 		}
@@ -901,6 +1195,7 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 			return
 		}
 	}
+	voiceActuallyChanged := false
 	if voiceNeedsChange {
 		status = newCallModeStatus("enabling_voice", "正在启用模块 IMS/VoLTE")
 		status.ADBAuthorizationAccepted = authorizationPerformed
@@ -913,10 +1208,16 @@ func (a *app) runCallModeEnable(confirmADBAuthorization bool) {
 			a.failCallModeWithBackup("通话模式准备已安全停止", "检测到通话、呼叫或未知通话状态；IMS/VoLTE 配置尚未修改。", backupPath)
 			return
 		}
-		if voiceErr := a.applyCallModeVoiceConfiguration(targetVoice); voiceErr != nil {
+		var voiceErr error
+		_, voiceActuallyChanged, voiceErr = a.applyCallModeVoiceConfigurationDetailed(targetVoice)
+		if voiceErr != nil {
 			a.failCallModeWithBackup("模块 IMS/VoLTE 配置未通过回读", voiceErr.Error(), backupPath)
 			return
 		}
+	}
+	if !usbNeedsChange && !voiceActuallyChanged && !forceRecoveryReboot {
+		a.finishCallModeAfterUSB(backupPath)
+		return
 	}
 	if call := a.currentCallState(); call.State != "idle" {
 		a.failCallModeWithBackup(

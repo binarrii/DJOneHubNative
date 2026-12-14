@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net/http"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,18 +15,32 @@ import (
 const (
 	defaultCallPollInterval          = 2 * time.Second
 	defaultCallStateCacheTTL         = 1200 * time.Millisecond
-	defaultIMSKeepaliveTickInterval  = 1 * time.Minute
-	defaultIMSKeepaliveIdleThreshold = 15 * time.Minute
-	defaultIMSKeepaliveToggleDelay   = 1200 * time.Millisecond
-	defaultIMSKeepaliveVerifyTimeout = 6 * time.Second
+	defaultIMSKeepaliveTickInterval  = 2 * time.Minute
+	defaultIMSRecoveryCooldown       = 5 * time.Minute
+	defaultIMSUnhealthyConfirmDelay  = 3 * time.Second
+	defaultIMSKeepaliveToggleDelay   = 3 * time.Second
+	defaultIMSKeepaliveVerifyTimeout = 15 * time.Second
 	defaultIMSKeepaliveVerifyStep    = 500 * time.Millisecond
+	defaultIMSRadioReattachDelay     = 2500 * time.Millisecond
+	defaultIMSWakeJumpTolerance      = 30 * time.Second
 	defaultUSBATSIMInfoCacheTTL      = 60 * time.Second
 	defaultUSBATIMSStatusCacheTTL    = 30 * time.Second
 )
 
+type imsHealthCheckResult struct {
+	Checked    bool   `json:"checked"`
+	Healthy    bool   `json:"healthy"`
+	Recovered  bool   `json:"recovered"`
+	Action     string `json:"action"`
+	IMSCID     int    `json:"ims_cid,omitempty"`
+	NASAligned bool   `json:"nas_aligned,omitempty"`
+	Detail     string `json:"detail,omitempty"`
+}
+
 var (
-	clipNumberPattern = regexp.MustCompile(`(?i)\+CLIP:\s*"([^"]*)"`)
-	qimsActPattern    = regexp.MustCompile(`(?i)\+QIMSACT:\s*(\d+)(?:\s*,\s*(\d+))?`)
+	clipNumberPattern  = regexp.MustCompile(`(?i)\+CLIP:\s*"([^"]*)"`)
+	qimsActPattern     = regexp.MustCompile(`(?i)\+QIMSACT:\s*(\d+)(?:\s*,\s*(\d+))?`)
+	ceregStatusPattern = regexp.MustCompile(`(?i)\+CEREG:\s*\d+,(\d+)`)
 )
 
 // usbATStatusCache 按 USB 枚举周期和 SIM 生命周期分层缓存状态查询结果，
@@ -160,8 +175,12 @@ func hasActivePDPContext(cgactResp string, cid int) bool {
 }
 
 func isLTERegistered(ceregResp string) bool {
-	status := firstNonZeroRegistration(ceregResp)
-	return status == 1 || status == 5
+	match := ceregStatusPattern.FindStringSubmatch(ceregResp)
+	if len(match) != 2 {
+		return false
+	}
+	status, err := strconv.Atoi(match[1])
+	return err == nil && (status == 1 || status == 5)
 }
 
 // MARK: - 通话状态后台轮询与短时快照缓存
@@ -281,6 +300,11 @@ func (a *app) invalidateUSBATStatusCache() {
 	a.usbATStatusCache.imsStatus = 0
 	a.usbATStatusCache.imsCID = 0
 	a.usbATStatusCache.mu.Unlock()
+
+	a.imsKeepaliveMu.Lock()
+	a.nasAlignedEnumID = ""
+	a.nasAlignedIMSI = ""
+	a.imsKeepaliveMu.Unlock()
 }
 
 func (a *app) invalidateUSBNetStatusCache() {
@@ -302,6 +326,10 @@ func (a *app) invalidateUSBATSIMStatusCache() {
 	a.usbATStatusCache.imsStatus = 0
 	a.usbATStatusCache.imsCID = 0
 	a.usbATStatusCache.mu.Unlock()
+
+	a.imsKeepaliveMu.Lock()
+	a.nasAlignedIMSI = ""
+	a.imsKeepaliveMu.Unlock()
 }
 
 func (a *app) setUSBATIMSStatusCache(status, imsCID int) {
@@ -341,7 +369,7 @@ func (a *app) queryUSBATIMSStatus(knownCID int) (int, int) {
 	return 0, imsCID
 }
 
-// MARK: - 纯 VoLTE 待机 IMS 保活
+// MARK: - 纯 VoLTE 待机 IMS 只读健康守望与按需自愈
 
 func (a *app) effectiveIMSKeepaliveTickInterval() time.Duration {
 	if a.imsKeepaliveTickInterval > 0 {
@@ -350,11 +378,18 @@ func (a *app) effectiveIMSKeepaliveTickInterval() time.Duration {
 	return defaultIMSKeepaliveTickInterval
 }
 
-func (a *app) effectiveIMSKeepaliveIdleThreshold() time.Duration {
-	if a.imsKeepaliveIdleThreshold > 0 {
-		return a.imsKeepaliveIdleThreshold
+func (a *app) effectiveIMSRecoveryCooldown() time.Duration {
+	if a.imsRecoveryCooldown > 0 {
+		return a.imsRecoveryCooldown
 	}
-	return defaultIMSKeepaliveIdleThreshold
+	return defaultIMSRecoveryCooldown
+}
+
+func (a *app) effectiveIMSUnhealthyConfirmDelay() time.Duration {
+	if a.imsUnhealthyConfirmDelay > 0 {
+		return a.imsUnhealthyConfirmDelay
+	}
+	return defaultIMSUnhealthyConfirmDelay
 }
 
 func (a *app) effectiveIMSKeepaliveToggleDelay() time.Duration {
@@ -378,6 +413,13 @@ func (a *app) effectiveIMSKeepaliveVerifyStep() time.Duration {
 	return defaultIMSKeepaliveVerifyStep
 }
 
+func (a *app) effectiveIMSRadioReattachDelay() time.Duration {
+	if a.imsRadioReattachDelay > 0 {
+		return a.imsRadioReattachDelay
+	}
+	return defaultIMSRadioReattachDelay
+}
+
 func (a *app) recordCallActivity() {
 	now := a.currentTime()
 	a.imsKeepaliveMu.Lock()
@@ -387,36 +429,51 @@ func (a *app) recordCallActivity() {
 	a.imsKeepaliveMu.Unlock()
 }
 
-func (a *app) recordIMSKeepaliveAttempt() {
+func (a *app) recordIMSRecoveryAttempt() {
 	now := a.currentTime()
 	a.imsKeepaliveMu.Lock()
+	a.lastIMSRecoveryAt = now
 	a.lastIMSKeepaliveAt = now
 	a.imsKeepaliveMu.Unlock()
 }
 
-func (a *app) imsKeepaliveDue(now time.Time) bool {
-	threshold := a.effectiveIMSKeepaliveIdleThreshold()
-	a.imsKeepaliveMu.Lock()
-	ref := a.lastCallActivityAt
-	if a.lastIMSKeepaliveAt.After(ref) {
-		ref = a.lastIMSKeepaliveAt
-	}
-	a.imsKeepaliveMu.Unlock()
+// elapsedWithWakeAwareness 同时比较单调时钟差值与挂钟差值（Round(0) 剥离单调读数），
+// 确保 macOS 休眠唤醒后能识别真实经过时长，同时在 NTP 回拨时由单调时钟兜底。
+func elapsedWithWakeAwareness(now, ref time.Time) time.Duration {
 	if ref.IsZero() {
-		return false
+		return 0
 	}
-	// macOS 休眠期间 Go 单调时钟会暂停，因此同时比较单调差值与挂钟差值（Round(0) 剥离单调读数），
-	// 确保系统唤醒后能识别真实经过的待机时长，同时在 NTP 回拨时仍可由单调时钟兜底。
 	elapsed := now.Sub(ref)
 	if wallElapsed := now.Round(0).Sub(ref.Round(0)); wallElapsed > elapsed {
 		elapsed = wallElapsed
 	}
-	return elapsed >= threshold
+	return elapsed
 }
 
-// startIMSKeepalive 在纯 VoLTE 待机空闲超过 15 分钟时，周期性软刷新 IMS 注册，
-// 防止运营商网络侧/模块 IMS SIP 绑定老化导致呼入静默失败。
-// 绝不周期性写入 AT+QCFG="ims"（会写 NAND EFS），也绝不触碰 CID 1 数据承载。
+func (a *app) imsRecoveryInCooldown(now time.Time) bool {
+	cooldown := a.effectiveIMSRecoveryCooldown()
+	a.imsKeepaliveMu.Lock()
+	ref := a.lastIMSRecoveryAt
+	a.imsKeepaliveMu.Unlock()
+	if ref.IsZero() {
+		return false
+	}
+	return elapsedWithWakeAwareness(now, ref) < cooldown
+}
+
+func imsWakeJumpDetected(lastTick, now time.Time, interval time.Duration) bool {
+	if lastTick.IsZero() {
+		return false
+	}
+	wallElapsed := now.Round(0).Sub(lastTick.Round(0))
+	return wallElapsed > interval+defaultIMSWakeJumpTolerance
+}
+
+// startIMSKeepalive 运行非破坏性只读 IMS 健康守望：
+//   - 每 2 分钟只读检查 +QIMSACT? 与 IMS PDP 激活状态，并监测 macOS 休眠唤醒后的挂钟跳变；
+//   - IMS 健康时绝不发送 AT+QIMSACT=0 或 AT+CGACT=0，避免无谓拆断 IPsec SA / 更换 IPv6 导致呼入黑洞；
+//   - 绝不引入 AT+QPING，绝不周期性写入 AT+QCFG="ims"，也绝不触碰 CID 1 数据承载；
+//   - 仅在确认 IMS 真正掉线且满足冷却窗口时，才执行带静默间隔的按需恢复。
 func (a *app) startIMSKeepalive(ctx context.Context) {
 	a.imsKeepaliveMu.Lock()
 	if a.lastCallActivityAt.IsZero() {
@@ -424,14 +481,24 @@ func (a *app) startIMSKeepalive(ctx context.Context) {
 	}
 	a.imsKeepaliveMu.Unlock()
 
-	ticker := time.NewTicker(a.effectiveIMSKeepaliveTickInterval())
+	interval := a.effectiveIMSKeepaliveTickInterval()
+	lastTick := a.currentTime()
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = a.runIMSKeepaliveOnce(ctx)
+			now := a.currentTime()
+			reason := "watchdog"
+			if imsWakeJumpDetected(lastTick, now, interval) {
+				log.Printf("ims watchdog: wall-clock wake jump detected (%s); running immediate read-only IMS health check",
+					now.Round(0).Sub(lastTick.Round(0)))
+				reason = "wake_jump"
+			}
+			lastTick = now
+			_ = a.runIMSHealthCheckOnce(ctx, reason)
 		}
 	}
 }
@@ -443,85 +510,475 @@ func (a *app) isIMSKeepaliveATAvailable() bool {
 	return a.currentUSBAT() != nil
 }
 
-// runIMSKeepaliveOnce 执行单次待机 IMS 保活检查与软刷新。
-// 返回 true 表示实际执行了 IMS 刷新（无论主路径还是回退路径）。
+func (a *app) callIMSCheckAPI(w http.ResponseWriter, r *http.Request) {
+	result := a.runIMSHealthCheckOnce(r.Context(), "api_check")
+	writeJSON(w, http.StatusOK, result)
+}
+
+// runIMSKeepaliveOnce 保留兼容入口，执行一次只读 IMS 健康检查与按需恢复，
+// 返回 true 表示实际触发并完成了 IMS 恢复。
 func (a *app) runIMSKeepaliveOnce(ctx context.Context) bool {
+	return a.runIMSHealthCheckOnce(ctx, "watchdog").Recovered
+}
+
+// runIMSHealthCheckOnce 执行单次只读 IMS 健康检查，必要时完成一次性语音优先 NAS 对齐，
+// 仅在二次确认 IMS 真正失活且未在冷却期时才执行恢复。
+func (a *app) runIMSHealthCheckOnce(ctx context.Context, reason string) imsHealthCheckResult {
 	if ctx.Err() != nil {
-		return false
+		return imsHealthCheckResult{Action: "skipped_canceled"}
 	}
 	if a.isCallModeOperationRunning() || isActiveESIMOperation(a.currentESIMOperation()) {
-		return false
+		return imsHealthCheckResult{Action: "skipped_busy"}
 	}
 	if !a.isIMSKeepaliveATAvailable() {
-		return false
+		return imsHealthCheckResult{Action: "skipped_unavailable"}
 	}
-	if !a.imsKeepaliveDue(a.currentTime()) {
-		return false
-	}
-	// adbSettleRemaining 会检查 USB 枚举，必须在获取 callControlMu 之前执行以遵守锁顺序。
+	// adbSettleRemaining 与 currentUSBEnumerationID 会检查 USB 枚举，必须在获取 callControlMu 之前执行以遵守锁顺序。
 	if a.adbSettleRemaining() > 0 {
-		return false
+		return imsHealthCheckResult{Action: "skipped_busy", Detail: "adb_settle"}
+	}
+	enumID := a.currentUSBEnumerationID()
+
+	a.callControlMu.Lock()
+	if ctx.Err() != nil {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{Action: "skipped_canceled"}
+	}
+	if a.isCallModeOperationRunning() || isActiveESIMOperation(a.currentESIMOperation()) {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{Action: "skipped_busy"}
+	}
+	state := a.queryCallState()
+	if state.State != "idle" {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{Action: "skipped_not_idle", Detail: state.State}
+	}
+
+	voice, err := a.readCallModeVoiceConfiguration()
+	if err != nil || !voice.ready() {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{Action: "skipped_not_ready"}
+	}
+	ceregResp, err := a.runATCommand("AT+CEREG?", 3*time.Second)
+	if err != nil || !isLTERegistered(ceregResp) {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{Action: "skipped_no_lte"}
+	}
+
+	nasAligned := a.ensureVoiceCentricNASLocked(ctx, enumID, voice)
+
+	healthy, known, imsCID, probeDetail := a.probeIMSHealthLocked()
+	if !known {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_ready",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     probeDetail,
+		}
+	}
+	if healthy {
+		a.setUSBATIMSStatusCache(1, imsCID)
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    true,
+			Action:     "healthy",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+
+	if _, incoming := a.cachedURCCallState(); incoming {
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_idle",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     "incoming_urc",
+		}
+	}
+	if a.imsRecoveryInCooldown(a.currentTime()) {
+		a.setUSBATIMSStatusCache(0, imsCID)
+		a.callControlMu.Unlock()
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "cooldown",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     probeDetail,
+		}
+	}
+	// 释放 callControlMu 后再等待短静默确认期，避免阻塞来电状态查询、接听、拨号或挂断。
+	a.callControlMu.Unlock()
+
+	// 二次确认：等待短静默期后再次只读核验，避免打断瞬时小区切换或模块原生 SIP 续约。
+	confirmDelay := a.effectiveIMSUnhealthyConfirmDelay()
+	if !sleepKeepaliveCtx(ctx, confirmDelay) {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_canceled",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+	if a.adbSettleRemaining() > 0 {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_busy",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     "adb_settle",
+		}
 	}
 
 	a.callControlMu.Lock()
 	defer a.callControlMu.Unlock()
 
 	if ctx.Err() != nil {
-		return false
-	}
-	if a.isCallModeOperationRunning() || isActiveESIMOperation(a.currentESIMOperation()) {
-		return false
-	}
-	if !a.imsKeepaliveDue(a.currentTime()) {
-		return false
-	}
-	state := a.queryCallState()
-	if state.State != "idle" {
-		return false
-	}
-
-	voice, err := a.readCallModeVoiceConfiguration()
-	if err != nil || !voice.ready() {
-		return false
-	}
-	ceregResp, err := a.runATCommand("AT+CEREG?", 3*time.Second)
-	if err != nil || !isLTERegistered(ceregResp) {
-		return false
-	}
-	cgdcontResp, cgdcontErr := a.runATCommand("AT+CGDCONT?", 4*time.Second)
-	imsCID := 0
-	if cgdcontErr == nil {
-		imsCID = findIMSPDPCID(cgdcontResp)
-	}
-
-	a.recordIMSKeepaliveAttempt()
-	refreshed, imsActive := a.refreshIMSLocked(ctx, imsCID)
-	if refreshed {
-		if imsActive {
-			a.setUSBATIMSStatusCache(1, imsCID)
-		} else {
-			a.setUSBATIMSStatusCache(0, imsCID)
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_canceled",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
 		}
 	}
-	return refreshed
+	if a.isCallModeOperationRunning() || isActiveESIMOperation(a.currentESIMOperation()) {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_busy",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_idle",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     "incoming_urc",
+		}
+	}
+	if state := a.queryCallState(); state.State != "idle" {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_idle",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     state.State,
+		}
+	}
+	ceregConfirm, ceregConfirmErr := a.runATCommand("AT+CEREG?", 3*time.Second)
+	if ceregConfirmErr != nil || !isLTERegistered(ceregConfirm) {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_no_lte",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+
+	confirmHealthy, confirmKnown, confirmCID, confirmDetail := a.probeIMSHealthLocked()
+	if confirmCID > 1 {
+		imsCID = confirmCID
+	}
+	if !confirmKnown {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_ready",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     confirmDetail,
+		}
+	}
+	if confirmHealthy {
+		a.setUSBATIMSStatusCache(1, imsCID)
+		log.Printf("ims watchdog (%s): transient IMS dip self-healed during %s confirm window (ims_cid=%d)", reason, confirmDelay, imsCID)
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    true,
+			Action:     "healthy",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "skipped_not_idle",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     "incoming_urc",
+		}
+	}
+	if a.imsRecoveryInCooldown(a.currentTime()) {
+		a.setUSBATIMSStatusCache(0, imsCID)
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    false,
+			Action:     "cooldown",
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+			Detail:     confirmDetail,
+		}
+	}
+
+	log.Printf("ims watchdog (%s): confirmed IMS unhealthy (%s, ims_cid=%d); starting recovery", reason, confirmDetail, imsCID)
+	action, imsActive := a.recoverIMSLocked(ctx, imsCID)
+	if imsActive {
+		a.setUSBATIMSStatusCache(1, imsCID)
+		return imsHealthCheckResult{
+			Checked:    true,
+			Healthy:    true,
+			Recovered:  action == "recovered_qimsact" || action == "recovered_cgact",
+			Action:     action,
+			IMSCID:     imsCID,
+			NASAligned: nasAligned,
+		}
+	}
+	if action == "recovery_failed" {
+		a.setUSBATIMSStatusCache(0, imsCID)
+	}
+	return imsHealthCheckResult{
+		Checked:    true,
+		Healthy:    false,
+		Recovered:  false,
+		Action:     action,
+		IMSCID:     imsCID,
+		NASAligned: nasAligned,
+		Detail:     confirmDetail,
+	}
 }
 
-// refreshIMSLocked 必须在持有 callControlMu 下调用。
-// 优先使用 AT+QIMSACT=0 -> 1.2s -> AT+QIMSACT=1 并轮询确认恢复到 +QIMSACT: 1,1；
-// 若主路径失败或未恢复，仅针对已确认 APN="ims" 且 CID>1 的承载执行 AT+CGACT=0/1 回退。
-// 任何退出路径（包括 ctx 取消）在释放锁前都必须先尝试恢复激活态。
-func (a *app) refreshIMSLocked(ctx context.Context, imsCID int) (attempted bool, imsActive bool) {
+// probeIMSHealthLocked 在持有 callControlMu 下执行纯只读 IMS 注册与承载健康检查。
+func (a *app) probeIMSHealthLocked() (healthy bool, known bool, imsCID int, detail string) {
+	qimsResp, qimsErr := a.runATCommand("AT+QIMSACT?", 3*time.Second)
+	cgdcontResp, cgdcontErr := a.runATCommand("AT+CGDCONT?", 4*time.Second)
+	if cgdcontErr == nil && !callModeATResponseIsError(cgdcontResp) {
+		imsCID = findIMSPDPCID(cgdcontResp)
+	}
+	cgactResp, cgactErr := a.runATCommand("AT+CGACT?", 3*time.Second)
+	cgactValid := cgactErr == nil && !callModeATResponseIsError(cgactResp)
+	pdpActive := imsCID > 1 && cgactValid && hasActivePDPContext(cgactResp, imsCID)
+
+	if qimsErr == nil && !callModeATResponseIsError(qimsResp) {
+		if enabled, registered, ok := parseQIMSACT(qimsResp); ok {
+			qimsHealthy := enabled == 1 && registered == 1
+			if imsCID > 1 {
+				if qimsHealthy {
+					if !cgactValid {
+						return false, false, imsCID, "unable to verify IMS PDP state"
+					}
+					if pdpActive {
+						return true, true, imsCID, ""
+					}
+					return false, true, imsCID, fmt.Sprintf("qimsact=%d,%d pdp_active=false", enabled, registered)
+				}
+				return false, true, imsCID, fmt.Sprintf("qimsact=%d,%d pdp_active=%v", enabled, registered, pdpActive)
+			}
+			if qimsHealthy {
+				return true, true, imsCID, ""
+			}
+			return false, true, imsCID, fmt.Sprintf("qimsact=%d,%d", enabled, registered)
+		}
+	}
+	if imsCID > 1 && cgactValid {
+		if pdpActive {
+			return true, true, imsCID, ""
+		}
+		return false, true, imsCID, fmt.Sprintf("ims_cid=%d pdp_active=false", imsCID)
+	}
+	return false, false, imsCID, "unable to determine IMS status"
+}
+
+func (a *app) cachedIMSI() string {
+	a.usbATStatusCache.mu.Lock()
+	imsi := a.usbATStatusCache.imsi
+	a.usbATStatusCache.mu.Unlock()
+	return imsi
+}
+
+// ensureVoiceCentricNASLocked 针对已处于通话就绪态的模块，按 (enumID, imsi) 维度一次性对齐
+// 语音优先 NAS 配置（纯 PS 运营商如 46015 对齐 CVMOD=1 / ServiceDomain=1 / CEMODE=3，双域运营商保持
+// CVMOD=3 / ServiceDomain=2 / CEMODE=1）。修改前确保该 IMEI 已有 SchemaVersion=3 保护备份。
+func (a *app) ensureVoiceCentricNASLocked(ctx context.Context, enumID string, voice callModeVoiceConfiguration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if voice.CEMODE == nil && voice.CVMOD == nil && voice.ServiceDomain == nil {
+		return false
+	}
+	imsi := a.cachedIMSI()
+	if imsi == "" {
+		if cimiResp, err := a.runATCommand("AT+CIMI", 3*time.Second); err == nil {
+			imsi = parseUSBATIMSI(cimiResp)
+		}
+	}
+	if imsi == "" {
+		return false
+	}
+
+	a.imsKeepaliveMu.Lock()
+	alreadyAligned := a.nasAlignedEnumID == enumID && a.nasAlignedIMSI == imsi
+	a.imsKeepaliveMu.Unlock()
+	if alreadyAligned {
+		return false
+	}
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return false
+	}
+
+	copsResp, _ := a.runATCommand("AT+COPS?", 3*time.Second)
+	cregResp, _ := a.runATCommand("AT+CREG?", 3*time.Second)
+	target := desiredVoiceCentricNASModes(imsi, copsResp, cregResp, voice)
+	markAligned := func() {
+		a.imsKeepaliveMu.Lock()
+		a.nasAlignedEnumID = enumID
+		a.nasAlignedIMSI = imsi
+		a.imsKeepaliveMu.Unlock()
+	}
+	if voice.sameWritableValues(target) {
+		markAligned()
+		return false
+	}
+
+	identity, err := a.currentCallModeModuleIdentity()
+	if err != nil {
+		log.Printf("ims watchdog: skipping NAS alignment because module identity is unavailable: %v", err)
+		return false
+	}
+	if !a.hasCallModeBackupForIMEI(identity.IMEI) {
+		usbResp, usbErr := a.runATCommand(`AT+QCFG="USBCFG"`, 4*time.Second)
+		if usbErr != nil {
+			log.Printf("ims watchdog: skipping NAS alignment because USBCFG read failed: %v", usbErr)
+			return false
+		}
+		composition, parseErr := parseUSBComposition(usbResp)
+		if parseErr != nil {
+			log.Printf("ims watchdog: skipping NAS alignment because USBCFG parse failed: %v", parseErr)
+			return false
+		}
+		backupPath, backupErr := a.saveCallModeUSBBackupWithIdentity(composition, voice, identity, callModeBackupReasonBeforeCallMode)
+		if backupErr != nil {
+			log.Printf("ims watchdog: skipping NAS alignment because safety backup failed: %v", backupErr)
+			return false
+		}
+		log.Printf("ims watchdog: saved baseline module backup before NAS alignment: %s", backupPath)
+	}
+
+	if ctx.Err() != nil {
+		return false
+	}
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return false
+	}
+
+	cemodeUnsupported, changed, applyErr := a.applyCallModeVoiceConfigurationDetailed(target)
+	if applyErr != nil {
+		log.Printf("ims watchdog: NAS alignment failed: %v", applyErr)
+		return false
+	}
+	markAligned()
+	imsiPrefix := imsi
+	if len(imsiPrefix) > 5 {
+		imsiPrefix = imsiPrefix[:5]
+	}
+	log.Printf("ims watchdog: aligned NAS voice/domain settings (plmn=%s, changed=%v, cemode_readonly=%v)",
+		imsiPrefix, changed, cemodeUnsupported)
+
+	// 若刚切换为纯 PS 服务域且 +CREG 仍停留于被拒态（3），在无来电 URC 时执行一次不掉 USB 的射频重附着。
+	if changed && target.ServiceDomain != nil && *target.ServiceDomain == 1 && ctx.Err() == nil {
+		if _, incoming := a.cachedURCCallState(); !incoming {
+			if cregAfter, err := a.runATCommand("AT+CREG?", 3*time.Second); err == nil && firstNonZeroRegistration(cregAfter) == 3 {
+				a.reattachRadioLocked(ctx)
+			}
+		}
+	}
+	return changed
+}
+
+// reattachRadioLocked 通过 AT+CFUN=0 -> 2.5s -> AT+CFUN=1 执行不掉 USB 的射频重附着。
+// 任何情况下（包括 ctx 取消）都必须发送 AT+CFUN=1 恢复射频。
+func (a *app) reattachRadioLocked(ctx context.Context) {
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return
+	}
+	resp0, err0 := a.runATCommand("AT+CFUN=0", 8*time.Second)
+	if !a.callModeATCommandAccepted(resp0, err0) {
+		log.Printf("ims watchdog: AT+CFUN=0 for radio re-attach not accepted: err=%v resp=%q", err0, strings.TrimSpace(resp0))
+		return
+	}
+	sleepKeepalive(a.effectiveIMSRadioReattachDelay())
+	resp1, err1 := a.runATCommand("AT+CFUN=1", 8*time.Second)
+	if !a.callModeATCommandAccepted(resp1, err1) {
+		sleepKeepalive(300 * time.Millisecond)
+		resp1, err1 = a.runATCommand("AT+CFUN=1", 8*time.Second)
+	}
+	if !a.callModeATCommandAccepted(resp1, err1) {
+		log.Printf("ims watchdog: AT+CFUN=1 restore after radio re-attach failed: err=%v resp=%q", err1, strings.TrimSpace(resp1))
+		return
+	}
+	verifyTimeout := a.effectiveIMSKeepaliveVerifyTimeout()
+	verifyStep := a.effectiveIMSKeepaliveVerifyStep()
+	deadline := time.Now().Add(verifyTimeout)
+	for {
+		if _, incoming := a.cachedURCCallState(); incoming {
+			return
+		}
+		if ceregResp, err := a.runATCommand("AT+CEREG?", 3*time.Second); err == nil && isLTERegistered(ceregResp) {
+			if qimsResp, qimsErr := a.runATCommand("AT+QIMSACT?", 3*time.Second); qimsErr == nil {
+				if enabled, registered, ok := parseQIMSACT(qimsResp); ok && enabled == 1 && registered == 1 {
+					log.Printf("ims watchdog: non-reboot radio re-attach recovered LTE+IMS")
+					return
+				}
+			}
+		}
+		if ctx.Err() != nil || !time.Now().Before(deadline) {
+			return
+		}
+		wait := min(verifyStep, time.Until(deadline))
+		if wait > 0 && !sleepKeepaliveCtx(ctx, wait) {
+			return
+		}
+	}
+}
+
+// recoverIMSLocked 必须在持有 callControlMu 下且仅在二次确认 IMS 失活后调用。
+// 主路径：AT+QIMSACT=0 -> 等待注销与 3s 静默间隔 -> AT+QIMSACT=1 -> 最多 15s 验证 +QIMSACT: 1,1 与 IMS PDP；
+// 回退路径：仅当主路径在 15s 后仍未恢复且存在已确认 APN="ims" 且 CID>1 的承载（绝不触碰 CID 1）且无来电 URC 时，
+// 执行 AT+CGACT=0,<cid> -> 3s -> AT+CGACT=1,<cid> -> AT+QIMSACT=1 -> 15s 验证 +QIMSACT: 1,1 与 IMS PDP。
+// 任何退出路径（包括 ctx 取消）在释放锁前都必须恢复激活态。
+func (a *app) recoverIMSLocked(ctx context.Context, imsCID int) (action string, imsActive bool) {
 	toggleDelay := a.effectiveIMSKeepaliveToggleDelay()
 	verifyTimeout := a.effectiveIMSKeepaliveVerifyTimeout()
 	verifyStep := a.effectiveIMSKeepaliveVerifyStep()
 
-	// 主路径：AT+QIMSACT=0 -> toggleDelay -> AT+QIMSACT=1
 	if ctx.Err() != nil {
-		return false, false
+		return "skipped_canceled", false
 	}
+	if _, incoming := a.cachedURCCallState(); incoming {
+		return "skipped_not_idle", true
+	}
+	a.recordIMSRecoveryAttempt()
+
+	// 主路径：AT+QIMSACT=0 -> 3s quiet settle -> AT+QIMSACT=1 -> 15s verify
 	resp0, err0 := a.runATCommand("AT+QIMSACT=0", 8*time.Second)
 	if a.callModeATCommandAccepted(resp0, err0) {
-		attempted = true
 		sleepKeepalive(toggleDelay)
 		resp1, err1 := a.runATCommand("AT+QIMSACT=1", 8*time.Second)
 		if !a.callModeATCommandAccepted(resp1, err1) {
@@ -530,34 +987,33 @@ func (a *app) refreshIMSLocked(ctx context.Context, imsCID int) (attempted bool,
 		}
 		if a.callModeATCommandAccepted(resp1, err1) {
 			if a.waitIMSRegisteredLocked(ctx, imsCID, verifyTimeout, verifyStep) {
-				log.Printf("ims keepalive: refreshed IMS registration via AT+QIMSACT=0/1 (ims_cid=%d)", imsCID)
-				return true, true
+				log.Printf("ims watchdog: recovered IMS registration via AT+QIMSACT=0/1 (ims_cid=%d)", imsCID)
+				return "recovered_qimsact", true
 			}
-			log.Printf("ims keepalive: AT+QIMSACT=0/1 completed but +QIMSACT: 1,1 / IMS PDP recovery was not confirmed within %s", verifyTimeout)
+			log.Printf("ims watchdog: AT+QIMSACT=0/1 completed but +QIMSACT: 1,1 / IMS PDP recovery was not confirmed within %s", verifyTimeout)
 		} else {
-			log.Printf("ims keepalive: AT+QIMSACT=1 restore failed: err=%v resp=%q", err1, strings.TrimSpace(resp1))
+			log.Printf("ims watchdog: AT+QIMSACT=1 restore failed: err=%v resp=%q", err1, strings.TrimSpace(resp1))
 		}
 	} else {
-		log.Printf("ims keepalive: AT+QIMSACT=0 not accepted (err=%v resp=%q); checking IMS PDP fallback", err0, strings.TrimSpace(resp0))
+		log.Printf("ims watchdog: AT+QIMSACT=0 not accepted (err=%v resp=%q); checking IMS PDP fallback", err0, strings.TrimSpace(resp0))
 	}
 
 	// 回退路径：仅针对 AT+CGDCONT? 明确验证 APN="ims" 且 CID > 1 的承载，绝不触碰 CID 1；
 	// 若期间已收到来电 URC，绝不拆断 IMS PDP 承载。
 	if imsCID <= 1 || ctx.Err() != nil {
-		return attempted, false
+		return "recovery_failed", false
 	}
 	if _, incoming := a.cachedURCCallState(); incoming {
-		log.Printf("ims keepalive: incoming call URC observed; skipping AT+CGACT fallback")
-		return attempted, true
+		log.Printf("ims watchdog: incoming call URC observed; skipping AT+CGACT fallback")
+		return "skipped_not_idle", true
 	}
 	deactCmd := fmt.Sprintf("AT+CGACT=0,%d", imsCID)
 	actCmd := fmt.Sprintf("AT+CGACT=1,%d", imsCID)
 	deactResp, deactErr := a.runATCommand(deactCmd, 8*time.Second)
 	if !a.callModeATCommandAccepted(deactResp, deactErr) {
-		log.Printf("ims keepalive: fallback %s not accepted: err=%v resp=%q", deactCmd, deactErr, strings.TrimSpace(deactResp))
-		return attempted, false
+		log.Printf("ims watchdog: fallback %s not accepted: err=%v resp=%q", deactCmd, deactErr, strings.TrimSpace(deactResp))
+		return "recovery_failed", false
 	}
-	attempted = true
 	sleepKeepalive(toggleDelay)
 	actResp, actErr := a.runATCommand(actCmd, 8*time.Second)
 	if !a.callModeATCommandAccepted(actResp, actErr) {
@@ -565,15 +1021,21 @@ func (a *app) refreshIMSLocked(ctx context.Context, imsCID int) (attempted bool,
 		actResp, actErr = a.runATCommand(actCmd, 8*time.Second)
 	}
 	if !a.callModeATCommandAccepted(actResp, actErr) {
-		log.Printf("ims keepalive: fallback %s restore failed: err=%v resp=%q", actCmd, actErr, strings.TrimSpace(actResp))
-		return true, false
+		log.Printf("ims watchdog: fallback %s restore failed: err=%v resp=%q", actCmd, actErr, strings.TrimSpace(actResp))
+		return "recovery_failed", false
 	}
-	if a.waitIMSPDPActiveLocked(ctx, imsCID, verifyTimeout, verifyStep) {
-		log.Printf("ims keepalive: refreshed IMS PDP via %s/%s", deactCmd, actCmd)
-		return true, true
+	qimsActResp, qimsActErr := a.runATCommand("AT+QIMSACT=1", 8*time.Second)
+	if !a.callModeATCommandAccepted(qimsActResp, qimsActErr) {
+		sleepKeepalive(min(300*time.Millisecond, toggleDelay))
+		_, _ = a.runATCommand("AT+QIMSACT=1", 8*time.Second)
 	}
-	log.Printf("ims keepalive: fallback %s did not confirm active IMS PDP within %s", actCmd, verifyTimeout)
-	return true, false
+	// 回退后必须同时确认 IMS PDP 激活与 +QIMSACT: 1,1，绝不可仅凭 PDP 激活就误判 IMS 已注册。
+	if a.waitIMSRegisteredLocked(ctx, imsCID, verifyTimeout, verifyStep) {
+		log.Printf("ims watchdog: recovered IMS via %s/%s + AT+QIMSACT=1", deactCmd, actCmd)
+		return "recovered_cgact", true
+	}
+	log.Printf("ims watchdog: fallback %s did not confirm +QIMSACT: 1,1 and active IMS PDP within %s", actCmd, verifyTimeout)
+	return "recovery_failed", false
 }
 
 func (a *app) waitIMSRegisteredLocked(ctx context.Context, imsCID int, timeout, step time.Duration) bool {
@@ -595,39 +1057,10 @@ func (a *app) waitIMSRegisteredLocked(ctx context.Context, imsCID int, timeout, 
 					return true
 				}
 				cgactResp, cgactErr := a.runATCommand("AT+CGACT?", 3*time.Second)
-				if cgactErr == nil && hasActivePDPContext(cgactResp, imsCID) {
+				if cgactErr == nil && !callModeATResponseIsError(cgactResp) && hasActivePDPContext(cgactResp, imsCID) {
 					return true
 				}
 			}
-		}
-		if ctx.Err() != nil || !time.Now().Before(deadline) {
-			return false
-		}
-		wait := min(step, time.Until(deadline))
-		if wait > 0 && !sleepKeepaliveCtx(ctx, wait) {
-			return false
-		}
-	}
-}
-
-func (a *app) waitIMSPDPActiveLocked(ctx context.Context, imsCID int, timeout, step time.Duration) bool {
-	if imsCID <= 1 {
-		return false
-	}
-	if step <= 0 {
-		step = defaultIMSKeepaliveVerifyStep
-	}
-	deadline := time.Now().Add(timeout)
-	for {
-		if _, incoming := a.cachedURCCallState(); incoming {
-			return true
-		}
-		cgactResp, cgactErr := a.runATCommand("AT+CGACT?", 3*time.Second)
-		if _, incoming := a.cachedURCCallState(); incoming {
-			return true
-		}
-		if cgactErr == nil && hasActivePDPContext(cgactResp, imsCID) {
-			return true
 		}
 		if ctx.Err() != nil || !time.Now().Before(deadline) {
 			return false

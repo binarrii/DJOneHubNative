@@ -124,6 +124,7 @@ final class DashboardStore: ObservableObject {
     private var timer: Timer?
     private var cancellables = Set<AnyCancellable>()
     private var networkRecoveryTask: Task<Void, Never>?
+    private var wakeIMSCheckTask: Task<Void, Never>?
     private var lastObservedTrafficKey: String?
     private var moduleIPv6DelayedRefreshTask: Task<Void, Never>?
     private var lastAutomaticNetworkRecoveryAt: Date?
@@ -139,6 +140,7 @@ final class DashboardStore: ObservableObject {
 
     init(backend: BackendProcess) {
         self.backend = backend
+        DashboardStore.shared = self
         AudioBridge.shared.observe { [weak self] state in
             guard let self else { return }
             self.callAudio = state
@@ -176,6 +178,8 @@ final class DashboardStore: ObservableObject {
         audioError = nil
         networkRecoveryTask?.cancel()
         networkRecoveryTask = nil
+        wakeIMSCheckTask?.cancel()
+        wakeIMSCheckTask = nil
         networkRecovering = false
         networkRecoveryMessage = nil
         health = nil
@@ -390,6 +394,33 @@ final class DashboardStore: ObservableObject {
     var canRetryNetworkConnection: Bool {
         guard let traffic else { return false }
         return isRecoverableNetworkFailure(traffic) && usbnetEnabled
+    }
+
+    /// 系统唤醒后的统一入口：并行处理 4G 网卡恢复与纯 VoLTE IMS 健康检查，
+    /// 即使未开启 USB 网卡或流量快照已可用，也会在唤醒稳定后触发一次只读 IMS 核验与按需自愈。
+    func handleSystemWake() {
+        recoverNetworkAfterWake()
+        scheduleWakeIMSCheck()
+    }
+
+    private func scheduleWakeIMSCheck() {
+        wakeIMSCheckTask?.cancel()
+        wakeIMSCheckTask = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: 4_000_000_000)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard case .running = self.backend.state else { return }
+            // 最坏情况含 3s 二次确认 + QIMSACT(3s+15s) + CGACT 回退(3s+15s) + AT 查询约 45s，
+            // 超时必须大于完整恢复窗口，避免客户端提前断开取消后端恢复上下文。
+            let _: CallIMSCheckResult? = try? await APIClient(timeoutInterval: 70)
+                .send("api/call/ims/check")
+            guard !Task.isCancelled else { return }
+            self.refresh()
+            self.pollCallStatus(force: true)
+        }
     }
 
     /// 系统唤醒后给 macOS 留出自然恢复时间；仍未恢复时只重启模块一次。

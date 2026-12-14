@@ -114,7 +114,7 @@ func (a *app) saveCallModeUSBBackup(composition usbComposition, reason string) (
 }
 
 func (a *app) saveCallModeUSBBackupWithIdentity(composition usbComposition, voice callModeVoiceConfiguration, identity callModeModuleIdentity, reason string) (string, error) {
-	voiceCopy := voice
+	voiceCopy := voice.clone()
 	backup := callModeUSBBackup{
 		SchemaVersion:  callModeBackupSchemaVersion,
 		Kind:           callModeBackupKind,
@@ -126,6 +126,38 @@ func (a *app) saveCallModeUSBBackupWithIdentity(composition usbComposition, voic
 		RestoreCommand: composition.command(),
 	}
 	return writeCallModeUSBBackup(a.callModeBackupDirectory(), backup)
+}
+
+func (a *app) hasCallModeBackupForIMEI(imei string) bool {
+	if !validCallModeIMEI(imei) {
+		return false
+	}
+	directory := a.callModeBackupDirectory()
+	entries, err := os.ReadDir(directory)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		id := entry.Name()
+		if !validCallModeBackupID(id) {
+			continue
+		}
+		payload, _, err := readCallModeBackupFile(directory, id)
+		if err != nil {
+			continue
+		}
+		backup, err := decodeCallModeUSBBackup(payload)
+		if err != nil {
+			continue
+		}
+		if validateCallModeUSBBackup(backup, true) == nil &&
+			backup.SchemaVersion == callModeBackupSchemaVersion &&
+			backup.Module.IMEI == imei &&
+			backup.Voice != nil {
+			return true
+		}
+	}
+	return false
 }
 
 func writeCallModeUSBBackup(directory string, backup callModeUSBBackup) (string, error) {
@@ -624,11 +656,20 @@ func (a *app) runCallModeRestore(backupID string) {
 			return
 		}
 	}
+	cemodeUnsupported := false
+	voiceActuallyChanged := false
 	if voiceChanged {
-		if voiceErr := a.applyCallModeVoiceConfiguration(*backup.Voice); voiceErr != nil {
+		var voiceErr error
+		cemodeUnsupported, voiceActuallyChanged, voiceErr = a.applyCallModeVoiceConfigurationDetailed(*backup.Voice)
+		if voiceErr != nil {
 			a.failCallModeWithBackup("还原 IMS/VoLTE 配置回读失败，模块尚未重启", voiceErr.Error(), safetyPath)
 			return
 		}
+	}
+	if !usbChanged && !voiceActuallyChanged {
+		_ = os.Remove(safetyPath)
+		a.finishCallModeRestore(backupID, backupPath, backup, "", false)
+		return
 	}
 	status = newCallModeStatus("restarting_restore", "模块正在重启并应用还原配置")
 	status.ADBEnabled = backup.USB.hasADB()
@@ -668,8 +709,9 @@ func (a *app) runCallModeRestore(backupID string) {
 				lastErr = voiceErr
 				continue
 			}
-			if !voice.sameWritableValues(*backup.Voice) {
-				lastErr = fmt.Errorf("模块已连接，但 IMS/VoLTE 配置尚未恢复为备份值：IMS=%d、volte_disabled=%d", voice.IMS, voice.VoLTEDisabled)
+			if !voice.sameWritableValuesWithOptions(*backup.Voice, !cemodeUnsupported) {
+				lastErr = fmt.Errorf("模块已连接，但 IMS/VoLTE 配置尚未恢复为备份值：IMS=%d、volte_disabled=%d、cemode=%s、cvmod=%s、service_domain=%s",
+					voice.IMS, voice.VoLTEDisabled, formatOptionalInt(voice.CEMODE), formatOptionalInt(voice.CVMOD), formatOptionalInt(voice.ServiceDomain))
 				continue
 			}
 		}
