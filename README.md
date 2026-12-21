@@ -8,7 +8,7 @@
 <h1 align="center">DJOneHub</h1>
 
 <p align="center">
-  <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/License-PolyForm%20Noncommercial-orange"></a>
+  <a href="LICENSE"><img alt="License: MITNC-1.0" src="https://img.shields.io/badge/License-MITNC--1.0-red"></a>
   <img alt="macOS" src="https://img.shields.io/badge/macOS-13.0%2B-black?logo=apple&logoColor=white">
   <img alt="SwiftUI" src="https://img.shields.io/badge/SwiftUI-5-orange?logo=swift&logoColor=white">
   <img alt="Go" src="https://img.shields.io/badge/Go-1.26.3-blue?logo=go&logoColor=white">
@@ -102,7 +102,7 @@ API 模型与端点已通过无硬件环境自动验证（`app/Tests/APIProbe`�
 
 ## 许可证
 
-本项目继承上游的 PolyForm Noncommercial License 1.0.0，仅限非商业用途，并保留上游声明 `Copyright iniwex5 (https://github.com/iniwex5/vohive)`。详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本项目原创代码采用 **MIT + NO CLAUDE License（`MITNC-1.0`）**（`SPDX-License-Identifier: LicenseRef-MITNC-1.0`）；仓库中源自上游的 Go 后端部分仍遵循 [PolyForm Noncommercial License 1.0.0](https://polyformproject.org/licenses/noncommercial/1.0.0)（仅限非商业用途），并保留上游声明 `Copyright iniwex5 (https://github.com/iniwex5/vohive)`，因此包含上游后端的整体分发仍仅限非商业用途。详见 [LICENSE](LICENSE) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 
 ## 社区
 
@@ -115,5 +115,5 @@ API 模型与端点已通过无硬件环境自动验证（`app/Tests/APIProbe`�
 感谢以下项目及其贡献者：
 
 - DJOneHubNative 基于 [ZenGeekLabs/DJOneHub](https://github.com/ZenGeekLabs/DJOneHub) 开发，保留了其 Go 核心，并将原有 Web 界面重构为原生 SwiftUI 应用。
-- [iniwex5/vohive](https://github.com/iniwex5/vohive) 是 DJOneHub 的上游项目，本项目沿用了其中的核心实现与许可证声明。
+- [iniwex5/vohive](https://github.com/iniwex5/vohive) 是 DJOneHub 的上游项目，本项目后端沿用了其中的核心实现并保留其上游许可证声明。
 - 通话功能的实现参考了 [rogerbush007-a11y/DJOneHub-mac-enhanced](https://github.com/rogerbush007-a11y/DJOneHub-mac-enhanced) 提供的方案。

@@ -109,8 +109,13 @@ struct AboutView: View {
 
                 GroupedFormSection("许可证") {
                     GroupedFormRow {
-                        Text("PolyForm Noncommercial License 1.0.0（仅限非商业用途）")
-                            .font(.callout)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("MIT + NO CLAUDE License (MITNC-1.0)")
+                                .font(.callout)
+                            Text("上游后端部分遵循 PolyForm Noncommercial 1.0.0，整体分发仅限非商业用途")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     GroupedFormDivider()
                     GroupedFormRow {

@@ -1,6 +1,8 @@
 # Third-Party Notices
 
-DJOneHub contains code derived from the upstream VoHive project and retains the license and required notice provided in the repository root [`LICENSE`](LICENSE):
+Original code, native macOS application components, scripts, documentation, and modifications authored for DJOneHubNative are licensed under the **MIT + NO CLAUDE License (`MITNC-1.0`)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.0`) in the repository root [`LICENSE`](LICENSE).
+
+Portions of `backend/` derived from upstream [`ZenGeekLabs/DJOneHub`](https://github.com/ZenGeekLabs/DJOneHub) and [`iniwex5/vohive`](https://github.com/iniwex5/vohive) remain licensed under the **PolyForm Noncommercial License 1.0.0** (<https://polyformproject.org/licenses/noncommercial/1.0.0>), restricting use and distribution of those upstream-derived portions (and combined distributions incorporating them) to noncommercial purposes, and retain the upstream required notice:
 
 ```text
 Required Notice: Copyright iniwex5 (https://github.com/iniwex5/vohive)
